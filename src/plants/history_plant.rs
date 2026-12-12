@@ -71,9 +71,9 @@ pub(crate) enum HistoryPlantCommand {
 pub(crate) enum ReplayQuery {
     Time(TimeBarReplayRequest),
     Tick(TickBarReplayRequest),
+    Volume(VolumeProfileMinuteBarsRequest),
     RangeBar(BarReplayRequest),
     VolumeBar(BarReplayRequest),
-    VolumeProfile(VolumeProfileMinuteBarsRequest),
 }
 
 impl ReplayQuery {
@@ -81,9 +81,8 @@ impl ReplayQuery {
         match self {
             ReplayQuery::Time(query) => query.complete_past,
             ReplayQuery::Tick(query) => query.complete_past,
-            ReplayQuery::RangeBar(_)
-            | ReplayQuery::VolumeBar(_)
-            | ReplayQuery::VolumeProfile(_) => None,
+            ReplayQuery::Volume(_) => None,
+            ReplayQuery::RangeBar(_) | ReplayQuery::VolumeBar(_) => None,
         }
     }
 }
@@ -147,7 +146,8 @@ impl ReplayQuery {
 /// | Tick bars from a [`TickBarReplayRequest`] | [`load_tick_bar_replay`] | one per N trades |
 /// | Time bars from a [`TimeBarReplayRequest`] | [`load_time_bar_replay`] | one per interval |
 ///
-/// The struct forms send `user_max_count` and `resume_bars` as given.
+/// The struct forms send `user_max_count` and `resume_bars` as given. For
+/// tick and time bars, set `resume_bars` yourself to lift the 10,000-record cap.
 ///
 /// # Limits on tick and time bar replays
 ///
@@ -344,10 +344,10 @@ impl PlantKind for HistoryPlant {
                 cx.send_replay(
                     |api| match query {
                         ReplayQuery::Time(query) => api.request_time_bar_replay(&query),
-                        ReplayQuery::Tick(query) => api.request_tick_bar_replay(query),
-                        ReplayQuery::RangeBar(query) => api.request_range_bar_replay(query),
-                        ReplayQuery::VolumeBar(query) => api.request_volume_bar_replay(query),
-                        ReplayQuery::VolumeProfile(query) => {
+                        ReplayQuery::Tick(query) => api.request_tick_bar_replay(&query),
+                        ReplayQuery::RangeBar(query) => api.request_range_bar_replay(&query),
+                        ReplayQuery::VolumeBar(query) => api.request_volume_bar_replay(&query),
+                        ReplayQuery::Volume(query) => {
                             api.request_volume_profile_minute_bars(&query)
                         }
                     },
@@ -1053,7 +1053,7 @@ impl RithmicHistoryPlantHandle {
         &self,
         request: VolumeProfileMinuteBarsRequest,
     ) -> Result<Vec<RithmicResponse>, RithmicError> {
-        self.replay(ReplayQuery::VolumeProfile(request)).await
+        self.replay(ReplayQuery::Volume(request)).await
     }
 
     /// Start a live feed of time bars as they complete.
@@ -1180,6 +1180,80 @@ impl RithmicHistoryPlantHandle {
             bar_sub_type,
             bar_type_specifier,
             request_tick_bar_update::Request::Unsubscribe,
+        )
+        .await
+    }
+
+    /// Subscribe to regular range bars. Bars arrive on
+    /// [`subscription_receiver`](Self::subscription_receiver) as [`RithmicMessage::TickBar`].
+    pub async fn subscribe_range_bar_updates(
+        &self,
+        symbol: &str,
+        exchange: &str,
+        bar_type_specifier: &str,
+    ) -> Result<RithmicResponse, RithmicError> {
+        self.subscribe_tick_bar_updates(
+            symbol,
+            exchange,
+            request_tick_bar_update::BarType::RangeBar,
+            request_tick_bar_update::BarSubType::Regular,
+            bar_type_specifier,
+        )
+        .await
+    }
+
+    /// Stop a feed started by
+    /// [`subscribe_range_bar_updates`](Self::subscribe_range_bar_updates). Pass
+    /// the same arguments you subscribed with.
+    pub async fn unsubscribe_range_bar_updates(
+        &self,
+        symbol: &str,
+        exchange: &str,
+        bar_type_specifier: &str,
+    ) -> Result<RithmicResponse, RithmicError> {
+        self.unsubscribe_tick_bar_updates(
+            symbol,
+            exchange,
+            request_tick_bar_update::BarType::RangeBar,
+            request_tick_bar_update::BarSubType::Regular,
+            bar_type_specifier,
+        )
+        .await
+    }
+
+    /// Subscribe to regular volume bars. Bars arrive on
+    /// [`subscription_receiver`](Self::subscription_receiver) as [`RithmicMessage::TickBar`].
+    pub async fn subscribe_volume_bar_updates(
+        &self,
+        symbol: &str,
+        exchange: &str,
+        bar_type_specifier: &str,
+    ) -> Result<RithmicResponse, RithmicError> {
+        self.subscribe_tick_bar_updates(
+            symbol,
+            exchange,
+            request_tick_bar_update::BarType::VolumeBar,
+            request_tick_bar_update::BarSubType::Regular,
+            bar_type_specifier,
+        )
+        .await
+    }
+
+    /// Stop a feed started by
+    /// [`subscribe_volume_bar_updates`](Self::subscribe_volume_bar_updates). Pass
+    /// the same arguments you subscribed with.
+    pub async fn unsubscribe_volume_bar_updates(
+        &self,
+        symbol: &str,
+        exchange: &str,
+        bar_type_specifier: &str,
+    ) -> Result<RithmicResponse, RithmicError> {
+        self.unsubscribe_tick_bar_updates(
+            symbol,
+            exchange,
+            request_tick_bar_update::BarType::VolumeBar,
+            request_tick_bar_update::BarSubType::Regular,
+            bar_type_specifier,
         )
         .await
     }

@@ -284,7 +284,7 @@ fn bar_replay(specifier: &str) -> BarReplayRequest {
 
 #[tokio::test]
 async fn range_and_volume_replays_send_the_selected_type_and_return_the_bars() {
-    use crate::rti::request_tick_bar_replay::{BarSubType, BarType, TimeOrder};
+    use crate::rti::request_tick_bar_replay::{BarSubType, BarType, Direction, TimeOrder};
 
     let (handle, actor, mut client) = running_plant_with_handle().await;
 
@@ -312,6 +312,7 @@ async fn range_and_volume_replays_send_the_selected_type_and_return_the_bars() {
         assert_eq!(sent.bar_type, Some(bar_type.into()));
         assert_eq!(sent.bar_sub_type, Some(BarSubType::Regular.into()));
         assert_eq!(sent.bar_type_specifier.as_deref(), Some(specifier));
+        assert_eq!(sent.direction, Some(Direction::First.into()));
         assert_eq!(sent.time_order, Some(TimeOrder::Forwards.into()));
         assert_eq!(sent.symbol.as_deref(), Some("ESZ6"));
         assert_eq!(sent.exchange.as_deref(), Some("CME"));
@@ -997,5 +998,83 @@ async fn bar_update_pairs_send_subscribe_then_unsubscribe() {
         Some(request_tick_bar_update::Request::Unsubscribe.into())
     );
 
+    actor.abort();
+}
+
+#[tokio::test]
+async fn range_and_volume_updates_subscribe_and_unsubscribe_with_the_same_size() {
+    use crate::rti::{
+        RequestTickBarUpdate, ResponseTickBarUpdate, TickBar,
+        request_tick_bar_update::{BarSubType, BarType, Request},
+    };
+
+    let (mut handle, actor, mut client) = running_plant_with_handle().await;
+    let feeds = [(BarType::RangeBar, "2.5"), (BarType::VolumeBar, "500")];
+
+    let wire = async {
+        for (bar_type, size) in feeds {
+            for action in [Request::Subscribe, Request::Unsubscribe] {
+                let sent =
+                    RequestTickBarUpdate::decode(read_wire_request(&mut client).await.as_slice())
+                        .expect("a tick bar update request");
+                assert_eq!(sent.template_id, 204);
+                assert_eq!(sent.request, Some(action.into()));
+                assert_eq!(sent.symbol.as_deref(), Some("ESZ6"));
+                assert_eq!(sent.exchange.as_deref(), Some("CME"));
+                assert_eq!(sent.bar_type, Some(bar_type.into()));
+                assert_eq!(sent.bar_sub_type, Some(BarSubType::Regular.into()));
+                assert_eq!(sent.bar_type_specifier.as_deref(), Some(size));
+
+                let ack = ResponseTickBarUpdate {
+                    template_id: 205,
+                    user_msg: sent.user_msg,
+                    rp_code: vec!["0".into()],
+                };
+                write_wire_response(&mut client, &ack).await;
+                if action == Request::Subscribe {
+                    let bar = TickBar {
+                        template_id: 251,
+                        symbol: sent.symbol,
+                        exchange: sent.exchange,
+                        r#type: sent.bar_type,
+                        sub_type: sent.bar_sub_type,
+                        type_specifier: sent.bar_type_specifier,
+                        ..Default::default()
+                    };
+                    write_wire_response(&mut client, &bar).await;
+                }
+            }
+        }
+    };
+
+    let updates = async {
+        for reply in [
+            handle
+                .subscribe_range_bar_updates("ESZ6", "CME", "2.5")
+                .await,
+            handle
+                .unsubscribe_range_bar_updates("ESZ6", "CME", "2.5")
+                .await,
+            handle
+                .subscribe_volume_bar_updates("ESZ6", "CME", "500")
+                .await,
+            handle
+                .unsubscribe_volume_bar_updates("ESZ6", "CME", "500")
+                .await,
+        ] {
+            assert_eq!(reply.expect("an acknowledgement").rp_code_num(), Some("0"));
+        }
+        for (bar_type, size) in feeds {
+            let update = handle.subscription_receiver.recv().await.unwrap();
+            assert!(matches!(update.message, RithmicMessage::TickBar(bar)
+                if bar.r#type == Some(bar_type.into()) && bar.type_specifier.as_deref() == Some(size)));
+        }
+    };
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(updates, wire);
+    })
+    .await
+    .expect("both feeds must deliver their acknowledgements and bars");
     actor.abort();
 }

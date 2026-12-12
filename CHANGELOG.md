@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `load_range_bar_replay` and `load_volume_bar_replay` on the history handle
   take a `BarReplayRequest` with Rithmic's raw bar size.
+- `subscribe_range_bar_updates` and `subscribe_volume_bar_updates` start live
+  feeds of regular bars. Each has a matching `unsubscribe_*` method.
 
 ## [4.0.0]
 

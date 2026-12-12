@@ -787,13 +787,13 @@ impl RithmicSenderApi {
         self.request_to_buf(req, id)
     }
 
-    pub fn request_tick_bar_replay(&mut self, request: TickBarReplayRequest) -> (Vec<u8>, String) {
+    pub fn request_tick_bar_replay(&mut self, request: &TickBarReplayRequest) -> (Vec<u8>, String) {
         self.bar_replay(
             BarType::TickBar,
             BarReplayRequest {
-                symbol: request.symbol,
-                exchange: request.exchange,
-                bar_type_specifier: request.bar_type_specifier,
+                symbol: request.symbol.clone(),
+                exchange: request.exchange.clone(),
+                bar_type_specifier: request.bar_type_specifier.clone(),
                 start_time_sec: request.start_time_sec,
                 end_time_sec: request.end_time_sec,
                 user_max_count: request.user_max_count,
@@ -802,12 +802,12 @@ impl RithmicSenderApi {
         )
     }
 
-    pub fn request_range_bar_replay(&mut self, request: BarReplayRequest) -> (Vec<u8>, String) {
-        self.bar_replay(BarType::RangeBar, request)
+    pub fn request_range_bar_replay(&mut self, request: &BarReplayRequest) -> (Vec<u8>, String) {
+        self.bar_replay(BarType::RangeBar, request.clone())
     }
 
-    pub fn request_volume_bar_replay(&mut self, request: BarReplayRequest) -> (Vec<u8>, String) {
-        self.bar_replay(BarType::VolumeBar, request)
+    pub fn request_volume_bar_replay(&mut self, request: &BarReplayRequest) -> (Vec<u8>, String) {
+        self.bar_replay(BarType::VolumeBar, request.clone())
     }
 
     /// Template 206 covers all three bar types. Request regular bars, oldest first.
@@ -3535,15 +3535,15 @@ mod tests {
             ),
             (
                 206,
-                api.request_tick_bar_replay(TickBarReplayRequest::default()),
+                api.request_tick_bar_replay(&TickBarReplayRequest::default()),
             ),
             (
                 206,
-                api.request_range_bar_replay(BarReplayRequest::default()),
+                api.request_range_bar_replay(&BarReplayRequest::default()),
             ),
             (
                 206,
-                api.request_volume_bar_replay(BarReplayRequest::default()),
+                api.request_volume_bar_replay(&BarReplayRequest::default()),
             ),
             (
                 208,
