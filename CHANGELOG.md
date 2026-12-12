@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `TickBarReplayRequest::bar_type` selects tick, range or volume bars for
+  historical replay. Tick remains the default.
+
 ## [4.0.0]
 
 4.0.0 moves to R | Protocol API 0.90.0.0 (template version 5.55), changes how

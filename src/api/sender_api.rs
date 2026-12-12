@@ -787,8 +787,7 @@ impl RithmicSenderApi {
         self.request_to_buf(req, id)
     }
 
-    /// Always asks for regular tick bars, oldest first (`Direction::First`,
-    /// `TimeOrder::Forwards`).
+    /// Asks for regular bars of the selected type, oldest first.
     pub fn request_tick_bar_replay(&mut self, request: &TickBarReplayRequest) -> (Vec<u8>, String) {
         let id = self.get_next_message_id();
 
@@ -796,7 +795,7 @@ impl RithmicSenderApi {
             template_id: 206,
             exchange: Some(request.exchange.clone()),
             symbol: Some(request.symbol.clone()),
-            bar_type: Some(BarType::TickBar.into()),
+            bar_type: Some(BarType::from(request.bar_type).into()),
             bar_sub_type: Some(BarSubType::Regular.into()),
             bar_type_specifier: Some(request.bar_type_specifier.clone()),
             start_index: Some(request.start_time_sec),

@@ -234,11 +234,16 @@ async fn load_tick_bars_leaves_the_cap_in_place() {
 
 #[tokio::test]
 async fn load_tick_bar_replay_sends_the_request_as_given() {
+    use crate::TickBarType;
+    use crate::rti::request_tick_bar_replay::BarSubType;
+
     let (handle, actor, mut client) = running_plant_with_handle().await;
 
-    // Unset, off and on: the struct form must forward `resume_bars` untouched
-    // rather than defaulting it either way.
-    for resume_bars in [None, Some(false), Some(true)] {
+    for (bar_type, wire_type, specifier, resume_bars) in [
+        (None, 1, "1", None),
+        (Some(TickBarType::RangeBar), 2, " 2.5 ", Some(false)),
+        (Some(TickBarType::VolumeBar), 3, " 500 ", Some(true)),
+    ] {
         let mut request = TickBarReplayRequest::new()
             .symbol("ESZ6")
             .exchange("CME")
@@ -247,6 +252,9 @@ async fn load_tick_bar_replay_sends_the_request_as_given() {
             .end_time_sec(1000)
             .user_max_count(500);
 
+        if let Some(bar_type) = bar_type {
+            request = request.bar_type(bar_type).bar_type_specifier(specifier);
+        }
         request.resume_bars = resume_bars;
 
         let loader = {
@@ -258,12 +266,68 @@ async fn load_tick_bar_replay_sends_the_request_as_given() {
             .expect("the request must be a tick bar replay");
 
         assert_eq!(sent.template_id, 206);
+        assert_eq!(sent.bar_type, Some(wire_type));
+        assert_eq!(sent.bar_sub_type, Some(BarSubType::Regular.into()));
+        assert_eq!(sent.bar_type_specifier.as_deref(), Some(specifier));
         assert_eq!(sent.user_max_count, Some(500));
         assert_eq!(sent.resume_bars, resume_bars);
 
-        write_wire_response(&mut client, &tick_page_end(&sent.user_msg[0])).await;
-        reply_of(loader).await.expect("the load must succeed");
+        let id = &sent.user_msg[0];
+        let bar = ResponseTickBarReplay {
+            r#type: Some(wire_type),
+            type_specifier: Some(specifier.into()),
+            ..tick_at(id, 100, 1)
+        };
+        write_wire_response(&mut client, &bar).await;
+        write_wire_response(&mut client, &tick_page_end(id)).await;
+
+        let responses = reply_of(loader).await.expect("the load must succeed");
+        assert_eq!(responses.len(), 2);
+        assert!(matches!(
+            &responses[0].message,
+            RithmicMessage::ResponseTickBarReplay(received) if received == &bar
+        ));
+        assert_eq!(responses[1].rp_code_num(), Some("0"));
     }
+
+    actor.abort();
+}
+
+#[tokio::test]
+async fn load_range_bar_replay_returns_the_servers_rejection() {
+    let (handle, actor, mut client) = running_plant_with_handle().await;
+    let loader = tokio::spawn(async move {
+        handle
+            .load_tick_bar_replay(
+                TickBarReplayRequest::new()
+                    .symbol("ESZ6")
+                    .exchange("CME")
+                    .bar_type(crate::TickBarType::RangeBar)
+                    .bar_type_specifier("5")
+                    .start_time_sec(1)
+                    .end_time_sec(1000),
+            )
+            .await
+    });
+
+    let (_, id) = read_tick_replay(&mut client).await;
+    write_wire_response(
+        &mut client,
+        &ResponseTickBarReplay {
+            rp_code: vec!["7".into(), "refused".into()],
+            ..tick_page_end(&id)
+        },
+    )
+    .await;
+
+    let responses = reply_of(loader)
+        .await
+        .expect("the load must return the reply");
+    assert_eq!(responses.len(), 1);
+    assert!(matches!(
+        &responses[0].error,
+        Some(RithmicError::RequestRejected(error)) if error.message.as_deref() == Some("refused")
+    ));
 
     actor.abort();
 }
