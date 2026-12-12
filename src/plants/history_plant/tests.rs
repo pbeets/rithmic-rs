@@ -234,16 +234,13 @@ async fn load_tick_bars_leaves_the_cap_in_place() {
 
 #[tokio::test]
 async fn load_tick_bar_replay_sends_the_request_as_given() {
-    use crate::TickBarType;
-    use crate::rti::request_tick_bar_replay::BarSubType;
+    use crate::rti::request_tick_bar_replay::{BarSubType, BarType};
 
     let (handle, actor, mut client) = running_plant_with_handle().await;
 
-    for (bar_type, wire_type, specifier, resume_bars) in [
-        (None, 1, "1", None),
-        (Some(TickBarType::RangeBar), 2, " 2.5 ", Some(false)),
-        (Some(TickBarType::VolumeBar), 3, " 500 ", Some(true)),
-    ] {
+    // Unset, off and on: the struct form must forward `resume_bars` untouched
+    // rather than defaulting it either way.
+    for resume_bars in [None, Some(false), Some(true)] {
         let mut request = TickBarReplayRequest::new()
             .symbol("ESZ6")
             .exchange("CME")
@@ -252,9 +249,6 @@ async fn load_tick_bar_replay_sends_the_request_as_given() {
             .end_time_sec(1000)
             .user_max_count(500);
 
-        if let Some(bar_type) = bar_type {
-            request = request.bar_type(bar_type).bar_type_specifier(specifier);
-        }
         request.resume_bars = resume_bars;
 
         let loader = {
@@ -266,15 +260,68 @@ async fn load_tick_bar_replay_sends_the_request_as_given() {
             .expect("the request must be a tick bar replay");
 
         assert_eq!(sent.template_id, 206);
-        assert_eq!(sent.bar_type, Some(wire_type));
+        assert_eq!(sent.bar_type, Some(BarType::TickBar.into()));
         assert_eq!(sent.bar_sub_type, Some(BarSubType::Regular.into()));
-        assert_eq!(sent.bar_type_specifier.as_deref(), Some(specifier));
+        assert_eq!(sent.bar_type_specifier.as_deref(), Some("1"));
         assert_eq!(sent.user_max_count, Some(500));
         assert_eq!(sent.resume_bars, resume_bars);
 
+        write_wire_response(&mut client, &tick_page_end(&sent.user_msg[0])).await;
+        reply_of(loader).await.expect("the load must succeed");
+    }
+
+    actor.abort();
+}
+
+fn bar_replay(specifier: &str) -> BarReplayRequest {
+    BarReplayRequest::new()
+        .symbol("ESZ6")
+        .exchange("CME")
+        .bar_type_specifier(specifier)
+        .start_time_sec(1)
+        .end_time_sec(1000)
+}
+
+#[tokio::test]
+async fn range_and_volume_replays_send_the_selected_type_and_return_the_bars() {
+    use crate::rti::request_tick_bar_replay::{BarSubType, BarType, TimeOrder};
+
+    let (handle, actor, mut client) = running_plant_with_handle().await;
+
+    for (bar_type, specifier, resume) in [
+        (BarType::RangeBar, " 2.5 ", false),
+        (BarType::VolumeBar, " 500 ", true),
+    ] {
+        let request = bar_replay(specifier)
+            .user_max_count(500)
+            .resume_bars(resume);
+        let loader = {
+            let handle = handle.clone();
+            tokio::spawn(async move {
+                if bar_type == BarType::RangeBar {
+                    handle.load_range_bar_replay(request).await
+                } else {
+                    handle.load_volume_bar_replay(request).await
+                }
+            })
+        };
+
+        let sent = RequestTickBarReplay::decode(read_wire_request(&mut client).await.as_slice())
+            .expect("the request must be a tick bar replay");
+        assert_eq!(sent.template_id, 206);
+        assert_eq!(sent.bar_type, Some(bar_type.into()));
+        assert_eq!(sent.bar_sub_type, Some(BarSubType::Regular.into()));
+        assert_eq!(sent.bar_type_specifier.as_deref(), Some(specifier));
+        assert_eq!(sent.time_order, Some(TimeOrder::Forwards.into()));
+        assert_eq!(sent.symbol.as_deref(), Some("ESZ6"));
+        assert_eq!(sent.exchange.as_deref(), Some("CME"));
+        assert_eq!((sent.start_index, sent.finish_index), (Some(1), Some(1000)));
+        assert_eq!(sent.user_max_count, Some(500));
+        assert_eq!(sent.resume_bars, Some(resume));
+
         let id = &sent.user_msg[0];
         let bar = ResponseTickBarReplay {
-            r#type: Some(wire_type),
+            r#type: Some(bar_type.into()),
             type_specifier: Some(specifier.into()),
             ..tick_at(id, 100, 1)
         };
@@ -294,21 +341,32 @@ async fn load_tick_bar_replay_sends_the_request_as_given() {
 }
 
 #[tokio::test]
-async fn load_range_bar_replay_returns_the_servers_rejection() {
+async fn range_and_volume_replays_refuse_invalid_requests_before_sending() {
     let (handle, actor, mut client) = running_plant_with_handle().await;
-    let loader = tokio::spawn(async move {
+
+    let range = handle.clone();
+    let range = tokio::spawn(async move { range.load_range_bar_replay(bar_replay(" ")).await });
+    let volume = tokio::spawn(async move {
         handle
-            .load_tick_bar_replay(
-                TickBarReplayRequest::new()
-                    .symbol("ESZ6")
-                    .exchange("CME")
-                    .bar_type(crate::TickBarType::RangeBar)
-                    .bar_type_specifier("5")
-                    .start_time_sec(1)
-                    .end_time_sec(1000),
-            )
+            .load_volume_bar_replay(bar_replay("5").end_time_sec(0))
             .await
     });
+
+    for load in [range, volume] {
+        assert!(matches!(
+            reply_of(load).await,
+            Err(RithmicError::InvalidArgument(_))
+        ));
+    }
+    assert_wire_silent(&mut client).await;
+
+    actor.abort();
+}
+
+#[tokio::test]
+async fn load_range_bar_replay_returns_the_servers_rejection() {
+    let (handle, actor, mut client) = running_plant_with_handle().await;
+    let loader = tokio::spawn(async move { handle.load_range_bar_replay(bar_replay("5")).await });
 
     let (_, id) = read_tick_replay(&mut client).await;
     write_wire_response(

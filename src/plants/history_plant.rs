@@ -22,7 +22,8 @@ use crate::{
         request_time_bar_update,
     },
     types::{
-        TickBarReplayRequest, TimeBarReplayRequest, TimeBarType, VolumeProfileMinuteBarsRequest,
+        BarReplayRequest, TickBarReplayRequest, TimeBarReplayRequest, TimeBarType,
+        VolumeProfileMinuteBarsRequest,
     },
 };
 
@@ -70,7 +71,9 @@ pub(crate) enum HistoryPlantCommand {
 pub(crate) enum ReplayQuery {
     Time(TimeBarReplayRequest),
     Tick(TickBarReplayRequest),
-    Volume(VolumeProfileMinuteBarsRequest),
+    RangeBar(BarReplayRequest),
+    VolumeBar(BarReplayRequest),
+    VolumeProfile(VolumeProfileMinuteBarsRequest),
 }
 
 impl ReplayQuery {
@@ -78,7 +81,9 @@ impl ReplayQuery {
         match self {
             ReplayQuery::Time(query) => query.complete_past,
             ReplayQuery::Tick(query) => query.complete_past,
-            ReplayQuery::Volume(_) => None,
+            ReplayQuery::RangeBar(_)
+            | ReplayQuery::VolumeBar(_)
+            | ReplayQuery::VolumeProfile(_) => None,
         }
     }
 }
@@ -136,8 +141,10 @@ impl ReplayQuery {
 /// | Individual trades | [`load_ticks_all`] | one per trade |
 /// | Bars of N trades | [`load_tick_bars`] / [`load_tick_bars_all`] | one per N trades |
 /// | Bars of a fixed duration | [`load_time_bars`] / [`load_time_bars_all`] | one per interval |
+/// | Range bars | [`load_range_bar_replay`] | one per range bar |
+/// | Volume bars | [`load_volume_bar_replay`] | one per volume bar |
 /// | Volume traded at each price | [`load_volume_profile_minute_bars`] | one per minute |
-/// | Tick, range or volume bars | [`load_tick_bar_replay`] | one per bar |
+/// | Tick bars from a [`TickBarReplayRequest`] | [`load_tick_bar_replay`] | one per N trades |
 /// | Time bars from a [`TimeBarReplayRequest`] | [`load_time_bar_replay`] | one per interval |
 ///
 /// The struct forms send `user_max_count` and `resume_bars` as given.
@@ -156,6 +163,8 @@ impl ReplayQuery {
 /// [`load_tick_bars_all`]: RithmicHistoryPlantHandle::load_tick_bars_all
 /// [`load_time_bars`]: RithmicHistoryPlantHandle::load_time_bars
 /// [`load_time_bars_all`]: RithmicHistoryPlantHandle::load_time_bars_all
+/// [`load_range_bar_replay`]: RithmicHistoryPlantHandle::load_range_bar_replay
+/// [`load_volume_bar_replay`]: RithmicHistoryPlantHandle::load_volume_bar_replay
 /// [`load_volume_profile_minute_bars`]: RithmicHistoryPlantHandle::load_volume_profile_minute_bars
 /// [`load_tick_bar_replay`]: RithmicHistoryPlantHandle::load_tick_bar_replay
 /// [`load_time_bar_replay`]: RithmicHistoryPlantHandle::load_time_bar_replay
@@ -335,8 +344,10 @@ impl PlantKind for HistoryPlant {
                 cx.send_replay(
                     |api| match query {
                         ReplayQuery::Time(query) => api.request_time_bar_replay(&query),
-                        ReplayQuery::Tick(query) => api.request_tick_bar_replay(&query),
-                        ReplayQuery::Volume(query) => {
+                        ReplayQuery::Tick(query) => api.request_tick_bar_replay(query),
+                        ReplayQuery::RangeBar(query) => api.request_range_bar_replay(query),
+                        ReplayQuery::VolumeBar(query) => api.request_volume_bar_replay(query),
+                        ReplayQuery::VolumeProfile(query) => {
                             api.request_volume_profile_minute_bars(&query)
                         }
                     },
@@ -620,17 +631,20 @@ impl RithmicHistoryPlantHandle {
         .await
     }
 
-    /// Load regular tick, range or volume bars from a [`TickBarReplayRequest`].
+    /// Load tick bars from a [`TickBarReplayRequest`] you build yourself.
     ///
-    /// For range and volume bars, set [`bar_type`](TickBarReplayRequest::bar_type)
-    /// and supply Rithmic's raw [`bar_type_specifier`](TickBarReplayRequest::bar_type_specifier).
-    /// The positional tick loaders use the default tick type. Only tick bars
-    /// support [`complete_past`](TickBarReplayRequest::complete_past).
+    /// The positional tick loaders all end up here. Use this form to reach
+    /// fields they do not expose, such as
+    /// [`user_max_count`](TickBarReplayRequest::user_max_count) or a raw
+    /// [`bar_type_specifier`](TickBarReplayRequest::bar_type_specifier), or
+    /// [`complete_past`](TickBarReplayRequest::complete_past). The request is
+    /// sent exactly as given; `complete_past` stays on the client.
     ///
-    /// For tick bars, the server caps the reply at 10,000 records without
-    /// [`.resume_bars(true)`](TickBarReplayRequest::resume_bars). The tick
-    /// `_all` loaders set that flag for you. See [`load_ticks_all`](Self::load_ticks_all)
-    /// for how truncated replies are continued.
+    /// Without [`.resume_bars(true)`](TickBarReplayRequest::resume_bars), the
+    /// server caps the reply at 10,000 records and gives no sign it did. The
+    /// `_all` loaders set that flag for you. See
+    /// [`load_ticks_all`](Self::load_ticks_all) for how truncated replies are
+    /// continued.
     ///
     /// The window here is always Unix seconds. Only daily and weekly time bars
     /// take `YYYYMMDD` dates; see [`load_time_bar_replay`](Self::load_time_bar_replay).
@@ -657,15 +671,13 @@ impl RithmicHistoryPlantHandle {
     /// ```
     ///
     /// # Returns
-    /// One response per bar, followed by an end marker carrying no data.
-    /// A rejection in a replay frame is carried in its `error`. With
-    /// `complete_past` set, the last entry may be the first tick bar starting
-    /// after that second.
+    /// One response per bar, followed by an end marker carrying no data. With
+    /// `complete_past` set, the last entry may instead be the first bar
+    /// starting after that second.
     ///
     /// # Errors
     /// * [`RithmicError::InvalidArgument`] if the request fails
     ///   [`validate`](TickBarReplayRequest::validate). Nothing is sent.
-    /// * [`RithmicError::RequestRejected`] if the server refuses a continuation.
     /// * [`RithmicError::ConnectionClosed`] if the history plant has shut down.
     pub async fn load_tick_bar_replay(
         &self,
@@ -674,6 +686,38 @@ impl RithmicHistoryPlantHandle {
         request.validate()?;
 
         self.replay(ReplayQuery::Tick(request)).await
+    }
+
+    /// Load regular range bars. Pass Rithmic's size in [`BarReplayRequest::bar_type_specifier`].
+    ///
+    /// Each bar arrives as [`RithmicMessage::ResponseTickBarReplay`]. Check
+    /// [`RithmicResponse::error`] for a rejection in a replay frame.
+    ///
+    /// # Errors
+    /// Returns [`RithmicError::InvalidArgument`] before sending an invalid request,
+    /// [`RithmicError::RequestRejected`] if the server refuses a continuation, or
+    /// [`RithmicError::ConnectionClosed`] if the history plant has shut down.
+    pub async fn load_range_bar_replay(
+        &self,
+        request: BarReplayRequest,
+    ) -> Result<Vec<RithmicResponse>, RithmicError> {
+        request.validate()?;
+
+        self.replay(ReplayQuery::RangeBar(request)).await
+    }
+
+    /// Load regular volume bars. For volume at each price by minute, see
+    /// [`load_volume_profile_minute_bars`](Self::load_volume_profile_minute_bars).
+    ///
+    /// Returns [`RithmicMessage::ResponseTickBarReplay`] frames with the same
+    /// error handling as [`load_range_bar_replay`](Self::load_range_bar_replay).
+    pub async fn load_volume_bar_replay(
+        &self,
+        request: BarReplayRequest,
+    ) -> Result<Vec<RithmicResponse>, RithmicError> {
+        request.validate()?;
+
+        self.replay(ReplayQuery::VolumeBar(request)).await
     }
 
     /// Load every trade in the window, however many there are.
@@ -1009,7 +1053,7 @@ impl RithmicHistoryPlantHandle {
         &self,
         request: VolumeProfileMinuteBarsRequest,
     ) -> Result<Vec<RithmicResponse>, RithmicError> {
-        self.replay(ReplayQuery::Volume(request)).await
+        self.replay(ReplayQuery::VolumeProfile(request)).await
     }
 
     /// Start a live feed of time bars as they complete.

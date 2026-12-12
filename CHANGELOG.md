@@ -9,8 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- `TickBarReplayRequest::bar_type` selects tick, range or volume bars for
-  historical replay. Tick remains the default.
+- `load_range_bar_replay` and `load_volume_bar_replay` on the history handle
+  take a `BarReplayRequest` with Rithmic's raw bar size.
 
 ## [4.0.0]
 

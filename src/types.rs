@@ -14,7 +14,7 @@ use crate::{
         request_account_rms_updates::UpdateBits as RmsUpdateBits, request_bracket_order,
         request_cancel_all_orders, request_cancel_order, request_exit_position,
         request_market_data_update::UpdateBits, request_modify_order, request_new_order,
-        request_oco_order, request_tick_bar_replay, request_time_bar_update,
+        request_oco_order, request_time_bar_update,
     },
 };
 
@@ -1035,31 +1035,7 @@ fn validate_complete_past(
     Ok(())
 }
 
-/// The bar type to request from the tick bar replay endpoint.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
-#[non_exhaustive]
-pub enum TickBarType {
-    /// A fixed number of trades per bar.
-    #[default]
-    TickBar,
-    /// A range bar.
-    RangeBar,
-    /// A volume bar.
-    VolumeBar,
-}
-
-impl From<TickBarType> for request_tick_bar_replay::BarType {
-    fn from(bar_type: TickBarType) -> Self {
-        match bar_type {
-            TickBarType::TickBar => Self::TickBar,
-            TickBarType::RangeBar => Self::RangeBar,
-            TickBarType::VolumeBar => Self::VolumeBar,
-        }
-    }
-}
-
-/// A tick, range or volume bar replay request, passed to [`load_tick_bar_replay`].
+/// A tick bar replay request, passed to [`load_tick_bar_replay`].
 ///
 /// A tick bar groups a fixed number of trades. [`bar_length`](Self::bar_length)
 /// of 1 gives one bar per trade (the raw tape).
@@ -1092,23 +1068,22 @@ pub struct TickBarReplayRequest {
     pub symbol: String,
     /// The exchange code, e.g. `"CME"`.
     pub exchange: String,
-    /// Bar size as the string Rithmic expects. For tick bars, set it with
-    /// [`bar_length`](Self::bar_length).
+    /// Trades per bar, as the string Rithmic expects. Set it with
+    /// [`bar_length`](Self::bar_length) unless you need the raw form.
     pub bar_type_specifier: String,
     /// Start of the window as a Unix timestamp in seconds.
     pub start_time_sec: i32,
     /// End of the window as a Unix timestamp in seconds.
     pub end_time_sec: i32,
-    /// Cap on records returned. Unset tick replays have a server cap of 10,000.
+    /// Cap on records returned. Leaving this unset lets the server apply its
+    /// own cap of 10,000, silently.
     pub user_max_count: Option<i32>,
-    /// Resume flag. For tick bars, `Some(true)` lifts the server's record cap.
+    /// `Some(true)` lifts the server's 10,000 record cap, so the whole window
+    /// replays on this one request.
     pub resume_bars: Option<bool>,
     /// Return the reply at its first bar starting after this second instead of
-    /// waiting for the end marker. Client-side only and supported for tick bars.
+    /// waiting for the end marker. Client-side only.
     pub complete_past: Option<i32>,
-    /// Tick, range or volume. Defaults to tick.
-    #[cfg_attr(feature = "serde", serde(default))]
-    pub bar_type: TickBarType,
 }
 
 impl TickBarReplayRequest {
@@ -1129,19 +1104,14 @@ impl TickBarReplayRequest {
         self
     }
 
-    /// Select the bar type. Defaults to tick.
-    pub fn bar_type(mut self, bar_type: TickBarType) -> Self {
-        self.bar_type = bar_type;
-        self
-    }
-
-    /// How many trades go into each tick bar. 1 gives one bar per trade.
+    /// How many trades go into each bar. 1 gives one bar per trade.
     pub fn bar_length(mut self, bar_length: u32) -> Self {
         self.bar_type_specifier = bar_length.to_string();
         self
     }
 
-    /// The raw bar size Rithmic expects. Use this for range and volume bars.
+    /// The raw `bar_type_specifier` Rithmic expects, for a value
+    /// [`bar_length`](Self::bar_length) cannot express.
     pub fn bar_type_specifier(mut self, bar_type_specifier: impl Into<String>) -> Self {
         self.bar_type_specifier = bar_type_specifier.into();
         self
@@ -1165,22 +1135,22 @@ impl TickBarReplayRequest {
         self
     }
 
-    /// Set the resume flag. For tick bars, `true` lifts the server's record cap.
+    /// Lift the server's 10,000 record cap so the whole window replays at once.
     pub fn resume_bars(mut self, resume_bars: bool) -> Self {
         self.resume_bars = Some(resume_bars);
         self
     }
 
-    /// End a tick bar reply at its first bar starting after `second`.
-    /// Client-side only.
+    /// End the reply at its first bar starting after `second`; see
+    /// [`complete_past`](Self::complete_past). The `_all` loaders do not
+    /// take it: build the request and call `load_tick_bar_replay`.
     pub fn complete_past(mut self, second: i32) -> Self {
         self.complete_past = Some(second);
         self
     }
 
-    /// Validate the instrument, replay window and bar size. A tick bar size
-    /// must be a positive trade count. Range and volume sizes must be nonblank.
-    /// Only tick bars accept a `complete_past` second inside the window.
+    /// Requires a symbol, an exchange, a bar length of at least 1, an ordered
+    /// time window, and any `complete_past` second inside that window.
     pub fn validate(&self) -> Result<(), RithmicError> {
         validate_replay_window(
             "tick bar replay",
@@ -1190,34 +1160,135 @@ impl TickBarReplayRequest {
             self.end_time_sec,
         )?;
 
-        match self.bar_type {
-            TickBarType::TickBar => {
-                if !matches!(self.bar_type_specifier.parse::<u32>(), Ok(length) if length >= 1) {
-                    return Err(RithmicError::InvalidArgument(
-                        "bar_length must be at least 1".to_string(),
-                    ));
-                }
-
-                validate_complete_past(self.complete_past, self.start_time_sec, self.end_time_sec)
-            }
-            TickBarType::RangeBar | TickBarType::VolumeBar => {
-                if self.bar_type_specifier.trim().is_empty() {
-                    return Err(RithmicError::InvalidArgument(
-                        "bar_type_specifier must not be blank".to_string(),
-                    ));
-                }
-                if self.complete_past.is_some() {
-                    return Err(RithmicError::InvalidArgument(
-                        "complete_past is only supported for tick bars".to_string(),
-                    ));
-                }
-
-                Ok(())
-            }
+        if !matches!(self.bar_type_specifier.parse::<u32>(), Ok(length) if length >= 1) {
+            return Err(RithmicError::InvalidArgument(
+                "bar_length must be at least 1".to_string(),
+            ));
         }
+
+        validate_complete_past(self.complete_past, self.start_time_sec, self.end_time_sec)
     }
 
-    /// Return the request after [validating](Self::validate) it.
+    /// Requires a symbol, an exchange, a bar length of at least 1, an ordered
+    /// time window, and any `complete_past` second inside that window.
+    pub fn build(self) -> Result<Self, RithmicError> {
+        self.validate()?;
+        Ok(self)
+    }
+}
+
+/// The window and bar size for [`load_range_bar_replay`] or [`load_volume_bar_replay`].
+///
+/// The loader selects the bar type. Rithmic receives the size string as given.
+///
+/// # Example
+///
+/// ```no_run
+/// # use rithmic_rs::{BarReplayRequest, RithmicHistoryPlantHandle};
+/// # async fn example(handle: RithmicHistoryPlantHandle, size: &str) -> Result<(), rithmic_rs::RithmicError> {
+/// let request = BarReplayRequest::new()
+///     .symbol("ESZ6")
+///     .exchange("CME")
+///     .bar_type_specifier(size)
+///     .start_time_sec(1_750_000_000)
+///     .end_time_sec(1_750_003_600);
+///
+/// let bars = handle.load_range_bar_replay(request).await?;
+/// # Ok(())
+/// # }
+/// ```
+///
+/// [`load_range_bar_replay`]: crate::RithmicHistoryPlantHandle::load_range_bar_replay
+/// [`load_volume_bar_replay`]: crate::RithmicHistoryPlantHandle::load_volume_bar_replay
+#[derive(Debug, Clone, Default, PartialEq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
+#[must_use = "a request does nothing until passed to the history handle"]
+pub struct BarReplayRequest {
+    /// The trading symbol, e.g. `"ESZ6"`.
+    pub symbol: String,
+    /// The exchange code, e.g. `"CME"`.
+    pub exchange: String,
+    /// Rithmic's raw bar size.
+    pub bar_type_specifier: String,
+    /// Start of the window as a Unix timestamp in seconds.
+    pub start_time_sec: i32,
+    /// End of the window as a Unix timestamp in seconds.
+    pub end_time_sec: i32,
+    /// Maximum number of bars to return.
+    pub user_max_count: Option<i32>,
+    /// Rithmic's resume flag, left off when unset.
+    pub resume_bars: Option<bool>,
+}
+
+impl BarReplayRequest {
+    /// Start an empty request.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The trading symbol, e.g. `"ESZ6"`.
+    pub fn symbol(mut self, symbol: impl Into<String>) -> Self {
+        self.symbol = symbol.into();
+        self
+    }
+
+    /// The exchange code, e.g. `"CME"`.
+    pub fn exchange(mut self, exchange: impl Into<String>) -> Self {
+        self.exchange = exchange.into();
+        self
+    }
+
+    /// The raw bar size Rithmic expects for the selected loader.
+    pub fn bar_type_specifier(mut self, bar_type_specifier: impl Into<String>) -> Self {
+        self.bar_type_specifier = bar_type_specifier.into();
+        self
+    }
+
+    /// Start of the window as a Unix timestamp in seconds.
+    pub fn start_time_sec(mut self, start_time_sec: i32) -> Self {
+        self.start_time_sec = start_time_sec;
+        self
+    }
+
+    /// End of the window as a Unix timestamp in seconds.
+    pub fn end_time_sec(mut self, end_time_sec: i32) -> Self {
+        self.end_time_sec = end_time_sec;
+        self
+    }
+
+    /// Maximum number of bars to return.
+    pub fn user_max_count(mut self, user_max_count: i32) -> Self {
+        self.user_max_count = Some(user_max_count);
+        self
+    }
+
+    /// Set Rithmic's `resume_bars` flag.
+    pub fn resume_bars(mut self, resume_bars: bool) -> Self {
+        self.resume_bars = Some(resume_bars);
+        self
+    }
+
+    /// Require an instrument, an ordered window and a nonblank bar size.
+    pub fn validate(&self) -> Result<(), RithmicError> {
+        validate_replay_window(
+            "bar replay",
+            &self.symbol,
+            &self.exchange,
+            self.start_time_sec,
+            self.end_time_sec,
+        )?;
+
+        if self.bar_type_specifier.trim().is_empty() {
+            return Err(RithmicError::InvalidArgument(
+                "bar_type_specifier must not be blank".to_string(),
+            ));
+        }
+
+        Ok(())
+    }
+
+    /// Validate the request and return it on success.
     pub fn build(self) -> Result<Self, RithmicError> {
         self.validate()?;
         Ok(self)
@@ -1732,54 +1803,6 @@ mod tests {
         }
 
         assert_eq!(tick_replay().bar_length(5).bar_type_specifier, "5");
-    }
-
-    #[test]
-    fn range_and_volume_replay_require_a_specifier_and_use_the_server_end_marker() {
-        for bar_type in [TickBarType::RangeBar, TickBarType::VolumeBar] {
-            let request = tick_replay().bar_type(bar_type);
-            let err = request
-                .clone()
-                .bar_type_specifier(" ")
-                .build()
-                .unwrap_err()
-                .to_string();
-            assert!(
-                err.contains("bar_type_specifier must not be blank"),
-                "{err}"
-            );
-
-            let err = request
-                .complete_past(1_750_000_001)
-                .build()
-                .unwrap_err()
-                .to_string();
-            assert!(
-                err.contains("complete_past is only supported for tick bars"),
-                "{err}"
-            );
-        }
-    }
-
-    #[cfg(feature = "serde")]
-    #[test]
-    fn replay_requests_read_existing_serde_data_and_round_trip_a_bar_type() {
-        let json = serde_json::json!({
-            "symbol": "ESZ6",
-            "exchange": "CME",
-            "bar_type_specifier": "1",
-            "start_time_sec": 1_750_000_000,
-            "end_time_sec": 1_750_003_600,
-        });
-        let request: TickBarReplayRequest = serde_json::from_value(json).unwrap();
-        assert_eq!(request, tick_replay());
-
-        let request = request.bar_type(TickBarType::RangeBar);
-        let json = serde_json::to_value(&request).unwrap();
-        assert_eq!(
-            serde_json::from_value::<TickBarReplayRequest>(json).unwrap(),
-            request
-        );
     }
 
     #[test]
