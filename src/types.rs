@@ -1177,6 +1177,124 @@ impl TickBarReplayRequest {
     }
 }
 
+/// The window and bar size for [`load_range_bar_replay`] or [`load_volume_bar_replay`].
+///
+/// The loader selects the bar type. Rithmic receives the size string as given.
+///
+/// # Example
+///
+/// ```no_run
+/// # use rithmic_rs::{BarReplayRequest, RithmicHistoryPlantHandle};
+/// # async fn example(handle: RithmicHistoryPlantHandle, size: &str) -> Result<(), rithmic_rs::RithmicError> {
+/// let request = BarReplayRequest::new()
+///     .symbol("ESZ6")
+///     .exchange("CME")
+///     .bar_type_specifier(size)
+///     .start_time_sec(1_750_000_000)
+///     .end_time_sec(1_750_003_600);
+///
+/// let bars = handle.load_range_bar_replay(request).await?;
+/// # Ok(())
+/// # }
+/// ```
+///
+/// [`load_range_bar_replay`]: crate::RithmicHistoryPlantHandle::load_range_bar_replay
+/// [`load_volume_bar_replay`]: crate::RithmicHistoryPlantHandle::load_volume_bar_replay
+#[derive(Debug, Clone, Default, PartialEq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
+#[must_use = "a request does nothing until passed to the history handle"]
+pub struct BarReplayRequest {
+    /// The trading symbol, e.g. `"ESZ6"`.
+    pub symbol: String,
+    /// The exchange code, e.g. `"CME"`.
+    pub exchange: String,
+    /// Rithmic's raw bar size.
+    pub bar_type_specifier: String,
+    /// Start of the window as a Unix timestamp in seconds.
+    pub start_time_sec: i32,
+    /// End of the window as a Unix timestamp in seconds.
+    pub end_time_sec: i32,
+    /// Maximum number of bars to return.
+    pub user_max_count: Option<i32>,
+    /// Rithmic's resume flag, left off when unset.
+    pub resume_bars: Option<bool>,
+}
+
+impl BarReplayRequest {
+    /// Start an empty request.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The trading symbol, e.g. `"ESZ6"`.
+    pub fn symbol(mut self, symbol: impl Into<String>) -> Self {
+        self.symbol = symbol.into();
+        self
+    }
+
+    /// The exchange code, e.g. `"CME"`.
+    pub fn exchange(mut self, exchange: impl Into<String>) -> Self {
+        self.exchange = exchange.into();
+        self
+    }
+
+    /// The raw bar size Rithmic expects for the selected loader.
+    pub fn bar_type_specifier(mut self, bar_type_specifier: impl Into<String>) -> Self {
+        self.bar_type_specifier = bar_type_specifier.into();
+        self
+    }
+
+    /// Start of the window as a Unix timestamp in seconds.
+    pub fn start_time_sec(mut self, start_time_sec: i32) -> Self {
+        self.start_time_sec = start_time_sec;
+        self
+    }
+
+    /// End of the window as a Unix timestamp in seconds.
+    pub fn end_time_sec(mut self, end_time_sec: i32) -> Self {
+        self.end_time_sec = end_time_sec;
+        self
+    }
+
+    /// Maximum number of bars to return.
+    pub fn user_max_count(mut self, user_max_count: i32) -> Self {
+        self.user_max_count = Some(user_max_count);
+        self
+    }
+
+    /// Set Rithmic's `resume_bars` flag.
+    pub fn resume_bars(mut self, resume_bars: bool) -> Self {
+        self.resume_bars = Some(resume_bars);
+        self
+    }
+
+    /// Require an instrument, an ordered window and a nonblank bar size.
+    pub fn validate(&self) -> Result<(), RithmicError> {
+        validate_replay_window(
+            "bar replay",
+            &self.symbol,
+            &self.exchange,
+            self.start_time_sec,
+            self.end_time_sec,
+        )?;
+
+        if self.bar_type_specifier.trim().is_empty() {
+            return Err(RithmicError::InvalidArgument(
+                "bar_type_specifier must not be blank".to_string(),
+            ));
+        }
+
+        Ok(())
+    }
+
+    /// Validate the request and return it on success.
+    pub fn build(self) -> Result<Self, RithmicError> {
+        self.validate()?;
+        Ok(self)
+    }
+}
+
 /// A time bar replay request, passed to [`load_time_bar_replay`].
 ///
 /// A time bar covers a fixed span: [`bar_type`](Self::bar_type) picks the unit

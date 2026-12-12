@@ -46,8 +46,8 @@ use crate::{
         request_tick_bar_update, request_time_bar_replay, request_time_bar_update,
     },
     types::{
-        EntitlementKind, FillHistoryRange, MarketData, OrderType, PlaybackKind, RmsUpdates,
-        SessionConfig, TickBarReplayRequest, TimeBarReplayRequest, TimeBarType,
+        BarReplayRequest, EntitlementKind, FillHistoryRange, MarketData, OrderType, PlaybackKind,
+        RmsUpdates, SessionConfig, TickBarReplayRequest, TimeBarReplayRequest, TimeBarType,
         VolumeProfileMinuteBarsRequest,
     },
 };
@@ -787,18 +787,40 @@ impl RithmicSenderApi {
         self.request_to_buf(req, id)
     }
 
-    /// Always asks for regular tick bars, oldest first (`Direction::First`,
-    /// `TimeOrder::Forwards`).
     pub fn request_tick_bar_replay(&mut self, request: &TickBarReplayRequest) -> (Vec<u8>, String) {
+        self.bar_replay(
+            BarType::TickBar,
+            BarReplayRequest {
+                symbol: request.symbol.clone(),
+                exchange: request.exchange.clone(),
+                bar_type_specifier: request.bar_type_specifier.clone(),
+                start_time_sec: request.start_time_sec,
+                end_time_sec: request.end_time_sec,
+                user_max_count: request.user_max_count,
+                resume_bars: request.resume_bars,
+            },
+        )
+    }
+
+    pub fn request_range_bar_replay(&mut self, request: &BarReplayRequest) -> (Vec<u8>, String) {
+        self.bar_replay(BarType::RangeBar, request.clone())
+    }
+
+    pub fn request_volume_bar_replay(&mut self, request: &BarReplayRequest) -> (Vec<u8>, String) {
+        self.bar_replay(BarType::VolumeBar, request.clone())
+    }
+
+    /// Template 206 covers all three bar types. Request regular bars, oldest first.
+    fn bar_replay(&mut self, bar_type: BarType, request: BarReplayRequest) -> (Vec<u8>, String) {
         let id = self.get_next_message_id();
 
         let req = RequestTickBarReplay {
             template_id: 206,
-            exchange: Some(request.exchange.clone()),
-            symbol: Some(request.symbol.clone()),
-            bar_type: Some(BarType::TickBar.into()),
+            exchange: Some(request.exchange),
+            symbol: Some(request.symbol),
+            bar_type: Some(bar_type.into()),
             bar_sub_type: Some(BarSubType::Regular.into()),
-            bar_type_specifier: Some(request.bar_type_specifier.clone()),
+            bar_type_specifier: Some(request.bar_type_specifier),
             start_index: Some(request.start_time_sec),
             finish_index: Some(request.end_time_sec),
             direction: Some(Direction::First.into()),
@@ -3514,6 +3536,14 @@ mod tests {
             (
                 206,
                 api.request_tick_bar_replay(&TickBarReplayRequest::default()),
+            ),
+            (
+                206,
+                api.request_range_bar_replay(&BarReplayRequest::default()),
+            ),
+            (
+                206,
+                api.request_volume_bar_replay(&BarReplayRequest::default()),
             ),
             (
                 208,
