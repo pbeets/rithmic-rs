@@ -843,6 +843,10 @@ impl MarketData {
     pub(crate) fn bits(self) -> u32 {
         self.0
     }
+
+    pub(crate) fn without(self, other: Self) -> Self {
+        Self(self.0 & !other.0)
+    }
 }
 
 impl BitOr for MarketData {

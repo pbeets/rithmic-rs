@@ -105,9 +105,17 @@ and reconnection.
 
 Each attempt gets 5 seconds. Raise it with `connect_attempt_timeout` on the
 config builder if the server is far away. The retrying strategies keep trying
-forever unless you set `connect_total_timeout`. Once connected, the crate does
-not reconnect for you: see [`examples/reconnect.rs`](examples/reconnect.rs) for
-a loop that restores subscriptions.
+forever unless you set `connect_total_timeout`. By default the crate does not
+reconnect once a connection is established: see
+[`examples/reconnect.rs`](examples/reconnect.rs) for a manual loop, or opt in
+to [`ReconnectPolicy`](src/supervisor.rs) with
+`connect_with_supervisor(&config, strategy, policy)` to get per-plant
+single-flight reconnect supervision, subscription replay, logout-before-relogin,
+lifecycle events (`Connected`/`Disconnected`/`Fatal`), counters and health
+timestamps. Typed PnL snapshot rows (`list_account_summary`, `list_positions`),
+order state/fill confirmation (`OrderStateTracker`, `submit_market_and_confirm`)
+and paginated normalized history windows (`load_time_bars_window`) are
+available as additive, opt-in helpers.
 
 ## Architecture
 

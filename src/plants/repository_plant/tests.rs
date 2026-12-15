@@ -403,6 +403,7 @@ fn test_handle() -> (
     (
         RithmicRepositoryPlantHandle {
             sender,
+            shared: crate::supervisor::SupervisorShared::new("repository_plant"),
             subscription_receiver,
         },
         receiver,

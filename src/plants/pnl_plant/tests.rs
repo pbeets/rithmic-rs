@@ -43,6 +43,8 @@ async fn subscribe_through_the_handle_after_close_requested_reports_connection_c
     let handle = RithmicPnlPlantHandle {
         account: Arc::clone(&account),
         sender: command_sender,
+        shared: SupervisorShared::new("pnl_plant"),
+        snapshot_lock: Arc::new(tokio::sync::Mutex::new(())),
         subscription_receiver: SubscriptionFilter::new(
             account,
             plant.subscription_sender.subscribe(),
@@ -96,6 +98,8 @@ fn test_handle() -> (RithmicPnlPlantHandle, mpsc::Receiver<PnlPlantCommand>) {
     let handle = RithmicPnlPlantHandle {
         account: Arc::clone(&account),
         sender,
+        shared: SupervisorShared::new("pnl_plant"),
+        snapshot_lock: Arc::new(tokio::sync::Mutex::new(())),
         subscription_receiver: SubscriptionFilter::new(account, subscription_receiver),
     };
 

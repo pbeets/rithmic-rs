@@ -2,7 +2,7 @@
 //! [`PlantCore`] asks for. The [`core`](crate::plants::core) module docs walk
 //! a request from a handle call to the wire and back.
 
-use std::{collections::VecDeque, time::Duration};
+use std::{collections::VecDeque, sync::Arc, time::Duration};
 use tracing::{debug, error, info, warn};
 
 use futures_util::{
@@ -12,8 +12,8 @@ use futures_util::{
 
 use tokio::{
     net::TcpStream,
-    sync::{broadcast, mpsc},
-    time::Interval,
+    sync::{broadcast, mpsc, oneshot},
+    time::{Instant, Interval, sleep_until},
 };
 
 use tokio_tungstenite::{
@@ -23,17 +23,22 @@ use tokio_tungstenite::{
 
 use crate::{
     ConnectStrategy,
-    api::receiver_api::{RithmicReceiverApi, RithmicResponse},
-    config::RithmicConfig,
+    api::{
+        receiver_api::{RithmicReceiverApi, RithmicResponse},
+        sender_api::RithmicSenderApi,
+    },
+    config::{LoginConfig, RithmicConfig},
     error::RithmicError,
     ping_manager::PingManager,
     plants::{
-        core::{Effect, Event, PlantCore},
+        core::{Effect, Event, PlantCore, StopReason},
         kind::PlantKind,
     },
+    request_handler::RequestResult,
+    supervisor::{ReconnectPolicy, SupervisorShared},
     ws::{
-        PING_TIMEOUT_SECS, SEND_TIMEOUT_SECS, WebSocketSendError, connect_with_strategy,
-        get_heartbeat_interval, get_ping_interval, send_with_timeout,
+        PING_TIMEOUT_SECS, SEND_TIMEOUT_SECS, WebSocketSendError, connect_once,
+        connect_with_strategy, get_heartbeat_interval, get_ping_interval, send_with_timeout,
     },
 };
 
@@ -42,14 +47,78 @@ pub(crate) type WsSink = SplitSink<WsStream, Message>;
 pub(crate) type WsReader = SplitStream<WsStream>;
 
 /// Result of a single iteration of the plant's `select!` loop.
+async fn wait_login_deadline(deadline: Option<Instant>) {
+    match deadline {
+        Some(deadline) => sleep_until(deadline).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Turn a login reply into either success or the error the server/handle saw.
+fn login_result_error(result: RequestResult) -> Option<RithmicError> {
+    match result {
+        Err(error) => Some(error),
+        Ok(frames) => match frames.first() {
+            Some(frame) => frame.error.clone(),
+            None => Some(RithmicError::EmptyResponse),
+        },
+    }
+}
+
+/// Which URL reconnect attempt `attempt` (1-based) should use.
+fn reconnect_url(config: &RithmicConfig, strategy: ConnectStrategy, attempt: u32) -> String {
+    match strategy {
+        ConnectStrategy::AlternateWithRetry if attempt % 2 == 0 => config.beta_url.clone(),
+        _ => config.url.clone(),
+    }
+}
+
 pub(crate) enum SelectResult<C> {
     HeartbeatFired,
     PingFired,
     PingTimeout,
+    LoginTimeout,
     Command(C),
     RithmicMessage(Result<Message, Error>),
     /// The WebSocket reader stream returned `None` (clean EOF from the peer).
     StreamClosed,
+}
+
+/// Per-plant state kept across reconnects by a supervised actor.
+#[derive(Debug)]
+pub(crate) struct SupervisorRuntime {
+    pub(crate) policy: ReconnectPolicy,
+    pub(crate) config: RithmicConfig,
+    pub(crate) strategy: ConnectStrategy,
+    /// The login config accepted on the last connected session.
+    pub(crate) login_config: Option<LoginConfig>,
+    pub(crate) attempt: u32,
+    pub(crate) backoff_attempt: u32,
+    pub(crate) connected_at: Option<Instant>,
+    pub(crate) forced_logouts: Vec<Instant>,
+}
+
+impl SupervisorRuntime {
+    fn new(policy: ReconnectPolicy, config: &RithmicConfig, strategy: ConnectStrategy) -> Self {
+        Self {
+            policy,
+            config: config.clone(),
+            strategy,
+            login_config: None,
+            attempt: 0,
+            backoff_attempt: 0,
+            connected_at: None,
+            forced_logouts: Vec::new(),
+        }
+    }
+}
+
+/// How one connection loop ended.
+enum ConnectionOutcome {
+    /// The core asked the loop to stop; look at [`PlantCore::stop_reason`].
+    Stopped,
+    /// An automatic login failed while the socket was still open.
+    LoginFailed(RithmicError),
 }
 
 /// The actor every Rithmic plant runs on.
@@ -74,6 +143,14 @@ pub(crate) struct Plant<K: PlantKind, S = WsSink> {
     pub(crate) rithmic_receiver_api: RithmicReceiverApi,
     pub(crate) rithmic_sender: S,
     pub(crate) subscription_sender: broadcast::Sender<RithmicResponse>,
+    pub(crate) shared: Arc<SupervisorShared>,
+    pub(crate) supervisor: Option<SupervisorRuntime>,
+    /// Automatic-login result watcher while a reconnect login is in flight.
+    login_watch: Option<oneshot::Receiver<RequestResult>>,
+    /// Deadline for an automatic login; `None` disables the timer.
+    login_deadline: Option<Instant>,
+    /// Attempt number of the current connection (0 = initial).
+    connection_attempt: u32,
 }
 
 impl<K: PlantKind> Plant<K> {
@@ -84,6 +161,50 @@ impl<K: PlantKind> Plant<K> {
         subscription_sender: broadcast::Sender<RithmicResponse>,
         config: &RithmicConfig,
         strategy: ConnectStrategy,
+    ) -> Result<Plant<K>, RithmicError> {
+        let shared = SupervisorShared::new(K::SOURCE);
+        Self::new_shared(
+            kind,
+            request_receiver,
+            subscription_sender,
+            config,
+            strategy,
+            shared,
+            None,
+        )
+        .await
+    }
+
+    /// Connect a plant with an opt-in reconnection policy.
+    pub(crate) async fn new_supervised(
+        kind: K,
+        request_receiver: mpsc::Receiver<K::Command>,
+        subscription_sender: broadcast::Sender<RithmicResponse>,
+        config: &RithmicConfig,
+        strategy: ConnectStrategy,
+        policy: ReconnectPolicy,
+        shared: Arc<SupervisorShared>,
+    ) -> Result<Plant<K>, RithmicError> {
+        Self::new_shared(
+            kind,
+            request_receiver,
+            subscription_sender,
+            config,
+            strategy,
+            shared,
+            Some(policy),
+        )
+        .await
+    }
+
+    async fn new_shared(
+        kind: K,
+        request_receiver: mpsc::Receiver<K::Command>,
+        subscription_sender: broadcast::Sender<RithmicResponse>,
+        config: &RithmicConfig,
+        strategy: ConnectStrategy,
+        shared: Arc<SupervisorShared>,
+        policy: Option<ReconnectPolicy>,
     ) -> Result<Plant<K>, RithmicError> {
         let ws_stream = connect_with_strategy(
             &config.url,
@@ -97,13 +218,21 @@ impl<K: PlantKind> Plant<K> {
 
         let (rithmic_sender, rithmic_reader) = ws_stream.split();
 
-        Ok(Plant::with_connection(
+        let supervisor = policy.map(|policy| SupervisorRuntime::new(policy, config, strategy));
+
+        let plant = Plant::with_connection_shared(
             PlantCore::new(kind, config),
             request_receiver,
             subscription_sender,
             rithmic_sender,
             rithmic_reader,
-        ))
+            shared,
+        );
+
+        Ok(Plant {
+            supervisor,
+            ..plant
+        })
     }
 }
 
@@ -113,6 +242,7 @@ where
     S: Sink<Message, Error = Error> + Unpin,
 {
     /// The actor for `core`, over a connection that is already open.
+    #[cfg(test)]
     pub(crate) fn with_connection(
         core: PlantCore<K>,
         request_receiver: mpsc::Receiver<K::Command>,
@@ -120,6 +250,27 @@ where
         rithmic_sender: S,
         rithmic_reader: WsReader,
     ) -> Self {
+        Self::with_connection_shared(
+            core,
+            request_receiver,
+            subscription_sender,
+            rithmic_sender,
+            rithmic_reader,
+            SupervisorShared::new(K::SOURCE),
+        )
+    }
+
+    pub(crate) fn with_connection_shared(
+        core: PlantCore<K>,
+        request_receiver: mpsc::Receiver<K::Command>,
+        subscription_sender: broadcast::Sender<RithmicResponse>,
+        rithmic_sender: S,
+        rithmic_reader: WsReader,
+        shared: Arc<SupervisorShared>,
+    ) -> Self {
+        let mut core = core;
+        core.set_shared(shared.clone());
+
         Plant {
             core,
             interval: get_heartbeat_interval(None),
@@ -132,27 +283,404 @@ where
             },
             rithmic_sender,
             subscription_sender,
+            shared,
+            supervisor: None,
+            login_watch: None,
+            login_deadline: None,
+            connection_attempt: 0,
+        }
+    }
+}
+
+impl<K: PlantKind> Plant<K, WsSink> {
+    /// Run the actor until the connection ends or it is aborted.
+    ///
+    /// A supervised plant keeps going across transport failures; an ordinary
+    /// plant runs exactly one connection.
+    pub(crate) async fn run(&mut self) {
+        let mut attempt = 0u32;
+
+        loop {
+            self.connection_attempt = attempt;
+            self.core.set_connection_attempt(attempt);
+
+            let outcome = self.run_connection().await;
+            self.login_watch = None;
+            self.login_deadline = None;
+            let login_failed = matches!(outcome, ConnectionOutcome::LoginFailed(_));
+            let reason = match outcome {
+                ConnectionOutcome::LoginFailed(error) => StopReason::ConnectionLost(error),
+                ConnectionOutcome::Stopped => self
+                    .core
+                    .stop_reason()
+                    .unwrap_or(StopReason::ConnectionLost(RithmicError::ConnectionClosed)),
+            };
+
+            if self.supervisor.is_none() {
+                match &reason {
+                    StopReason::Shutdown => self.shared.status_stopped(),
+                    StopReason::ForcedLogout => self.shared.status_disconnected(
+                        &RithmicError::ForcedLogout("server sent forced logout".to_string()),
+                        attempt,
+                    ),
+                    StopReason::ConnectionLost(error) => {
+                        self.shared.status_disconnected(error, attempt)
+                    }
+                }
+                return;
+            }
+
+            if matches!(reason, StopReason::Shutdown) {
+                self.shared.status_stopped();
+                return;
+            }
+
+            let error = match &reason {
+                StopReason::ForcedLogout => {
+                    RithmicError::ForcedLogout("server sent forced logout".to_string())
+                }
+                StopReason::ConnectionLost(error) => error.clone(),
+                StopReason::Shutdown => unreachable!(),
+            };
+
+            if login_failed {
+                self.shared.record_login_failure(&error);
+            }
+
+            let policy = match self.supervisor.as_ref() {
+                Some(runtime) => runtime.policy.clone(),
+                None => unreachable!(),
+            };
+
+            if login_failed && policy.classify_login_error(&error).is_fatal() {
+                let _ = self
+                    .close_old_connection_best_effort(policy.get_logout_timeout())
+                    .await;
+                self.shared.status_fatal(&error);
+                return;
+            }
+
+            if matches!(reason, StopReason::ForcedLogout) {
+                let now = Instant::now();
+                let threshold = policy.get_forced_logout_storm_threshold();
+                let window = policy.get_forced_logout_storm_window();
+                let storm = match self.supervisor.as_mut() {
+                    Some(runtime) => {
+                        runtime
+                            .forced_logouts
+                            .retain(|at| now.duration_since(*at) <= window);
+                        runtime.forced_logouts.push(now);
+                        runtime.forced_logouts.len() >= threshold
+                    }
+                    None => false,
+                };
+
+                if storm {
+                    let _ = self
+                        .close_old_connection_best_effort(policy.get_logout_timeout())
+                        .await;
+                    let fatal = RithmicError::ReconnectExhausted(format!(
+                        "forced logout storm: {threshold} forced logouts within {window:?}"
+                    ));
+                    self.shared.record_forced_logout();
+                    self.shared.status_fatal(&fatal);
+                    return;
+                }
+            }
+
+            self.shared.status_disconnected(&error, attempt);
+
+            let stable = self
+                .supervisor
+                .as_ref()
+                .and_then(|runtime| runtime.connected_at)
+                .is_some_and(|at| at.elapsed() >= policy.get_stable_session_threshold());
+
+            if let Some(runtime) = self.supervisor.as_mut() {
+                runtime.connected_at = None;
+                if stable {
+                    runtime.backoff_attempt = 0;
+                }
+            }
+
+            // Single-flight reconnect: the old socket is logged out and closed
+            // before a new connection (and its login) is opened.
+            let _ = self
+                .close_old_connection_best_effort(policy.get_logout_timeout())
+                .await;
+
+            // Inner reconnect loop: back off, connect once, auto-login.
+            loop {
+                let next_attempt = match self.supervisor.as_mut() {
+                    Some(runtime) => {
+                        runtime.backoff_attempt = runtime.backoff_attempt.saturating_add(1);
+                        runtime.backoff_attempt
+                    }
+                    None => return,
+                };
+
+                if policy
+                    .get_max_attempts()
+                    .is_some_and(|max| next_attempt > max)
+                {
+                    let fatal = RithmicError::ReconnectExhausted(format!(
+                        "gave up after {next_attempt} reconnect attempt(s)"
+                    ));
+                    self.shared.status_fatal(&fatal);
+                    return;
+                }
+
+                let delay = policy.delay_for_attempt(next_attempt);
+                self.shared.status_reconnecting(next_attempt, delay);
+
+                if self.wait_backoff_or_shutdown(delay).await {
+                    self.shared.status_stopped();
+                    return;
+                }
+
+                let (config, link_url) = match self.supervisor.as_ref() {
+                    Some(runtime) => {
+                        let url = reconnect_url(&runtime.config, runtime.strategy, next_attempt);
+                        (runtime.config.clone(), url)
+                    }
+                    None => return,
+                };
+
+                match connect_once(&link_url, config.connect_attempt_timeout).await {
+                    Ok(ws_stream) => {
+                        let (sink, reader) = ws_stream.split();
+                        self.rithmic_sender = sink;
+                        self.rithmic_reader = reader;
+                        self.interval = get_heartbeat_interval(None);
+                        self.ping_interval = get_ping_interval();
+                        self.ping_manager = PingManager::new(PING_TIMEOUT_SECS);
+
+                        self.core.reset_for_connection();
+
+                        let login_config = self
+                            .supervisor
+                            .as_ref()
+                            .and_then(|runtime| runtime.login_config.clone());
+                        self.login_deadline = policy
+                            .get_login_timeout()
+                            .map(|timeout| Instant::now() + timeout);
+
+                        if let Some(login_config) = login_config {
+                            let (tx, rx) = oneshot::channel();
+                            let effects = self.core.start_login(login_config, tx);
+                            let stop = self.perform(effects).await;
+                            self.login_watch = Some(rx);
+
+                            if stop {
+                                let err = match self.core.stop_reason() {
+                                    Some(StopReason::ConnectionLost(error)) => error,
+                                    _ => RithmicError::ConnectionClosed,
+                                };
+                                self.login_watch = None;
+                                self.shared.record_failed_attempt(&err);
+                                let _ = self
+                                    .close_old_connection_best_effort(policy.get_logout_timeout())
+                                    .await;
+
+                                if policy
+                                    .get_max_attempts()
+                                    .is_some_and(|max| next_attempt >= max)
+                                {
+                                    let fatal = RithmicError::ReconnectExhausted(format!(
+                                        "reconnect failed after {next_attempt} attempt(s): {err}"
+                                    ));
+                                    self.shared.status_fatal(&fatal);
+                                    return;
+                                }
+
+                                continue;
+                            }
+                        }
+
+                        attempt = next_attempt;
+                        break;
+                    }
+
+                    Err(error) => {
+                        let error = RithmicError::ConnectionFailed(error.to_string());
+                        self.shared.record_failed_attempt(&error);
+
+                        if policy
+                            .get_max_attempts()
+                            .is_some_and(|max| next_attempt >= max)
+                        {
+                            let fatal = RithmicError::ReconnectExhausted(format!(
+                                "reconnect failed after {next_attempt} attempt(s): {error}"
+                            ));
+                            self.shared.status_fatal(&fatal);
+                            return;
+                        }
+                    }
+                }
+            }
         }
     }
 
-    /// Run the actor until the connection ends or it is aborted.
-    pub(crate) async fn run(&mut self) {
+    /// Sleep for `delay`, still serving shutdown commands from handles.
+    /// Returns true when a clean shutdown was requested.
+    async fn wait_backoff_or_shutdown(&mut self, delay: Duration) -> bool {
+        let sleep = tokio::time::sleep(delay);
+        tokio::pin!(sleep);
+
+        loop {
+            tokio::select! {
+                _ = &mut sleep => return false,
+
+                command = self.request_receiver.recv() => match command {
+                    Some(command) => {
+                        let stop = self.handle(Event::Command(command)).await;
+
+                        if stop || self.core.stop_reason() == Some(StopReason::Shutdown) {
+                            return true;
+                        }
+                    }
+
+                    None => return true,
+                },
+            }
+        }
+    }
+
+    /// Best-effort logout and close of the old socket before opening a new
+    /// one. A dead socket fails fast; a live one gets a bounded chance to
+    /// answer `RequestLogout`, respecting the provider's session cap.
+    async fn close_old_connection_best_effort(&mut self, timeout: Duration) -> bool {
+        let (logout_buf, _id) = RithmicSenderApi::new(&self.core.config).request_logout();
+
+        if send_with_timeout(
+            &mut self.rithmic_sender,
+            Message::Binary(logout_buf.into()),
+            timeout,
+        )
+        .await
+        .is_err()
+        {
+            return false;
+        }
+
+        // Wait briefly for the logout reply or the server's close, so a live
+        // session is really gone before the next login.
+        let deadline = Instant::now() + timeout;
+        let receiver_api = RithmicReceiverApi {
+            source: K::SOURCE.to_string(),
+        };
+
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+
+            match tokio::time::timeout(remaining, self.rithmic_reader.next()).await {
+                Ok(Some(Ok(Message::Binary(data)))) => {
+                    if let Ok(response) = receiver_api.buf_to_message(data) {
+                        if matches!(
+                            response.message,
+                            crate::rti::messages::RithmicMessage::ResponseLogout(_)
+                        ) {
+                            break;
+                        }
+                    }
+                }
+
+                Ok(Some(Ok(Message::Close(_)))) | Ok(None) | Err(_) => break,
+                Ok(Some(Ok(_))) => continue,
+                Ok(Some(Err(_))) => break,
+            }
+        }
+
+        let _ = send_with_timeout(&mut self.rithmic_sender, Message::Close(None), timeout).await;
+
+        true
+    }
+
+    /// Drive one connection's event loop.
+    async fn run_connection(&mut self) -> ConnectionOutcome {
         loop {
             let stop = match self.next_event().await {
                 SelectResult::HeartbeatFired => self.handle(Event::HeartbeatDue).await,
                 SelectResult::PingFired => self.handle(Event::PingDue).await,
                 SelectResult::PingTimeout => self.handle(Event::PingTimedOut).await,
+                SelectResult::LoginTimeout => {
+                    self.login_deadline = None;
+                    let error = RithmicError::Timeout("automatic login timed out".to_string());
+                    let _ = self
+                        .close_old_connection_best_effort(Duration::from_secs(SEND_TIMEOUT_SECS))
+                        .await;
+                    return ConnectionOutcome::LoginFailed(error);
+                }
                 SelectResult::Command(command) => self.handle(Event::Command(command)).await,
                 SelectResult::RithmicMessage(msg) => self.handle_rithmic_message(msg).await,
                 SelectResult::StreamClosed => self.handle(Event::StreamEnded).await,
             };
 
+            if let Some(outcome) = self.check_supervisor_progress() {
+                return outcome;
+            }
+
             if stop {
-                break;
+                return ConnectionOutcome::Stopped;
             }
         }
     }
 
+    /// Notice a successful login or a failed automatic re-login, and update
+    /// the shared lifecycle state.
+    fn check_supervisor_progress(&mut self) -> Option<ConnectionOutcome> {
+        if let Some(rx) = self.login_watch.as_mut() {
+            match rx.try_recv() {
+                Ok(result) => {
+                    self.login_watch = None;
+                    self.login_deadline = None;
+
+                    if let Some(error) = login_result_error(result) {
+                        return Some(ConnectionOutcome::LoginFailed(error));
+                    }
+                }
+                Err(oneshot::error::TryRecvError::Empty) => {}
+                Err(oneshot::error::TryRecvError::Closed) => {
+                    self.login_watch = None;
+                    self.login_deadline = None;
+
+                    return Some(ConnectionOutcome::LoginFailed(
+                        RithmicError::ConnectionClosed,
+                    ));
+                }
+            }
+        }
+
+        if self.core.is_ready() {
+            let attempt = self.connection_attempt;
+
+            if let Some(runtime) = self.supervisor.as_mut() {
+                if runtime.connected_at.is_none() {
+                    if let Some(config) = self.core.ready_login_config() {
+                        runtime.login_config = Some(config);
+                    }
+                    runtime.attempt = attempt;
+                    runtime.connected_at = Some(Instant::now());
+                }
+            }
+
+            if !self.shared.is_connected() {
+                self.shared.status_connected(attempt);
+            }
+        }
+
+        None
+    }
+}
+
+impl<K, S> Plant<K, S>
+where
+    K: PlantKind,
+    S: Sink<Message, Error = Error> + Unpin,
+{
     /// Hand `event` to the core and carry out what it asks. Returns `true` if
     /// the actor should stop.
     pub(crate) async fn handle(&mut self, event: Event<K::Command>) -> bool {
@@ -267,11 +795,13 @@ where
         let ping_manager = &mut self.ping_manager;
         let receiver = &mut self.request_receiver;
         let reader = &mut self.rithmic_reader;
+        let login_deadline = self.login_deadline;
 
         tokio::select! {
             _ = interval.tick()      => SelectResult::HeartbeatFired,
             _ = ping_interval.tick() => SelectResult::PingFired,
             _ = ping_manager.timed_out() => SelectResult::PingTimeout,
+            _ = wait_login_deadline(login_deadline) => SelectResult::LoginTimeout,
             Some(cmd) = receiver.recv() => SelectResult::Command(cmd),
             msg = reader.next() => match msg {
                 Some(m) => SelectResult::RithmicMessage(m),
@@ -292,6 +822,7 @@ where
         {
             Ok(()) => {
                 self.ping_manager.sent();
+                self.shared.health_state().mark_ping_sent();
 
                 None
             }
@@ -334,7 +865,10 @@ where
         )
         .await
         {
-            Ok(()) => None,
+            Ok(()) => {
+                self.shared.health_state().mark_heartbeat_sent();
+                None
+            }
 
             Err(WebSocketSendError::Transport(error)) => {
                 error!(
@@ -389,6 +923,7 @@ where
     pub(crate) async fn handle_rithmic_message(&mut self, message: Result<Message, Error>) -> bool {
         match message {
             Ok(Message::Close(frame)) => {
+                self.shared.health_state().mark_message();
                 info!(
                     "{}: received close frame: {:?}",
                     self.rithmic_receiver_api.source, frame
@@ -398,25 +933,41 @@ where
             }
 
             Ok(Message::Pong(_)) => {
+                self.shared.health_state().mark_message();
+                self.shared.health_state().mark_pong();
                 self.ping_manager.received();
 
                 false
             }
 
-            Ok(Message::Binary(data)) => match self.rithmic_receiver_api.buf_to_message(data) {
-                Ok(response) => self.handle(Event::Frame(response)).await,
+            Ok(Message::Binary(data)) => {
+                self.shared.health_state().mark_binary_frame();
 
-                Err(err_response) => {
-                    error!(
-                        "{}: decode failure: {:?}",
-                        self.rithmic_receiver_api.source, err_response
-                    );
+                match self.rithmic_receiver_api.buf_to_message(data) {
+                    Ok(response) => {
+                        if matches!(
+                            response.message,
+                            crate::rti::messages::RithmicMessage::ResponseHeartbeat(_)
+                        ) {
+                            self.shared.health_state().mark_heartbeat_reply();
+                        }
 
-                    self.handle(Event::Frame(err_response)).await
+                        self.handle(Event::Frame(response)).await
+                    }
+
+                    Err(err_response) => {
+                        error!(
+                            "{}: decode failure: {:?}",
+                            self.rithmic_receiver_api.source, err_response
+                        );
+
+                        self.handle(Event::Frame(err_response)).await
+                    }
                 }
-            },
+            }
 
             Ok(Message::Ping(data)) => {
+                self.shared.health_state().mark_message();
                 // Answer with a Pong carrying the same payload. With a split
                 // stream, tungstenite only flushes its own pong when the sink
                 // is polled, so send it here.

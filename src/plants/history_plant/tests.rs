@@ -63,6 +63,7 @@ async fn load_tick_bars_through_the_handle_after_close_requested_reports_connect
         sender: command_sender,
         subscription_receiver: subscription_sender.subscribe(),
         subscription_sender,
+        shared: SupervisorShared::new("history_plant"),
     };
 
     let actor = tokio::spawn(async move { plant.run().await });
@@ -96,6 +97,7 @@ async fn running_plant_with_handle() -> (
         sender: command_sender,
         subscription_receiver: subscription_sender.subscribe(),
         subscription_sender,
+        shared: SupervisorShared::new("history_plant"),
     };
 
     let actor = tokio::spawn(async move { plant.run().await });
@@ -359,6 +361,7 @@ fn test_handle() -> (
         sender,
         subscription_receiver,
         subscription_sender,
+        shared: SupervisorShared::new("history_plant"),
     };
 
     (handle, command_receiver)
@@ -395,6 +398,7 @@ fn handle_for(
         sender: command_sender,
         subscription_receiver: subscription_sender.subscribe(),
         subscription_sender,
+        shared: SupervisorShared::new("history_plant"),
     }
 }
 

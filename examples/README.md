@@ -59,6 +59,7 @@ from the repo root. Variables already set in your shell take precedence.
 | [`bracket_order.rs`](bracket_order.rs) | Placing a bracket and reading order notifications | yes, **places orders** |
 | [`trade_routes.rs`](trade_routes.rs) | Inspecting the routes orders will take | yes, **places orders** |
 | [`request_timeout.rs`](request_timeout.rs) | Timing out requests and orders, and finding out what a timed-out order did | yes, **places orders** |
+| [`protocol_probe.rs`](protocol_probe.rs) | Read-only probe verifying protocol 0.90.0.0 / template 5.55 against the configured gateway (e.g. Lucid) | |
 
 The three marked **places orders** send limit orders to your Demo account, priced to rest
 below the market, and cancel them before they exit.

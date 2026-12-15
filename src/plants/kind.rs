@@ -58,6 +58,14 @@ pub(crate) trait PlantKind {
         true
     }
 
+    /// Called once the login is ready. A supervised plant replays its
+    /// subscription registry here, after login-scoped state is loaded.
+    fn after_ready(&mut self, _cx: &mut Cx<'_, Self::Tag>) {}
+
+    /// Called when a new socket replaces an old one, before the automatic
+    /// login. Clear per-connection caches but keep subscription registries.
+    fn on_connection_reset(&mut self) {}
+
     /// Act on a command of the plant's own. Only runs while no close is
     /// requested.
     fn on_command(&mut self, command: Self::Command, cx: &mut Cx<'_, Self::Tag>);
