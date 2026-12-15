@@ -256,6 +256,15 @@ async fn connect_with_retry(
 /// Connect using `strategy`, giving each attempt up to `attempt_timeout` and
 /// all of them together up to `total_timeout` (`None` means no limit).
 /// `Simple` errors when its one attempt fails, the others once the total passes.
+/// One bounded connection attempt, used by a supervised plant's reconnect loop
+/// so the actor can remain responsive to shutdown commands between attempts.
+pub(crate) async fn connect_once(
+    url: &str,
+    attempt_timeout: Duration,
+) -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>, Error> {
+    connect(url, attempt_timeout).await
+}
+
 pub(crate) async fn connect_with_strategy(
     primary_url: &str,
     beta_url: &str,

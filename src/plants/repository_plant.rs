@@ -1,6 +1,6 @@
 //! Optional, user-scoped connection for reviewing and accepting Rithmic agreements.
 
-use std::convert::Infallible;
+use std::{convert::Infallible, sync::Arc};
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tracing::{error, info};
 
@@ -9,6 +9,7 @@ use crate::{
     api::receiver_api::RithmicResponse,
     config::{LoginConfig, RithmicConfig},
     error::RithmicError,
+    health::PlantHealthSnapshot,
     plants::{
         actor::Plant,
         await_all_responses, await_first_response,
@@ -16,6 +17,7 @@ use crate::{
     },
     request_handler::{RequestResult, Responder},
     rti::{messages::RithmicMessage, request_login::SysInfraType},
+    supervisor::{SupervisorEvent, SupervisorShared, SupervisorStats},
     types::MarketDataUsageCapacity,
 };
 
@@ -84,6 +86,7 @@ pub struct RithmicRepositoryPlant {
     connection_handle: tokio::task::JoinHandle<()>,
     sender: mpsc::Sender<RepositoryPlantCommand>,
     subscription_sender: broadcast::Sender<RithmicResponse>,
+    shared: Arc<SupervisorShared>,
 }
 
 impl RithmicRepositoryPlant {
@@ -111,13 +114,35 @@ impl RithmicRepositoryPlant {
             strategy,
         )
         .await?;
+        let shared = plant.shared.clone();
         let connection_handle = tokio::spawn(async move { plant.run().await });
 
         Ok(Self {
             connection_handle,
             sender,
             subscription_sender,
+            shared,
         })
+    }
+
+    /// True while the plant is logged in and ready.
+    pub fn is_connected(&self) -> bool {
+        self.shared.is_connected()
+    }
+
+    /// Connection and reconnect counters.
+    pub fn supervisor_stats(&self) -> SupervisorStats {
+        self.shared.stats()
+    }
+
+    /// Timestamped health snapshot for detecting wedged streams.
+    pub fn health(&self) -> PlantHealthSnapshot {
+        self.shared.health()
+    }
+
+    /// Subscribe to lifecycle events.
+    pub fn subscribe_events(&self) -> broadcast::Receiver<SupervisorEvent> {
+        self.shared.subscribe_events()
     }
 
     /// Create a handle to the same user session, with its own event receiver.
@@ -125,6 +150,7 @@ impl RithmicRepositoryPlant {
         RithmicRepositoryPlantHandle {
             sender: self.sender.clone(),
             subscription_receiver: self.subscription_sender.subscribe(),
+            shared: Arc::clone(&self.shared),
         }
     }
 
@@ -233,6 +259,7 @@ impl PlantKind for RepositoryPlant {
 /// Requests have no built-in deadline; use [`tokio::time::timeout`] if needed.
 pub struct RithmicRepositoryPlantHandle {
     sender: mpsc::Sender<RepositoryPlantCommand>,
+    shared: Arc<SupervisorShared>,
     /// Connection events, including forced logout and connection loss.
     /// Agreement replies are returned directly by the methods below.
     pub subscription_receiver: broadcast::Receiver<RithmicResponse>,
@@ -250,12 +277,33 @@ impl Clone for RithmicRepositoryPlantHandle {
     fn clone(&self) -> Self {
         Self {
             sender: self.sender.clone(),
+            shared: Arc::clone(&self.shared),
             subscription_receiver: self.subscription_receiver.resubscribe(),
         }
     }
 }
 
 impl RithmicRepositoryPlantHandle {
+    /// True while the plant is logged in and ready.
+    pub fn is_connected(&self) -> bool {
+        self.shared.is_connected()
+    }
+
+    /// Connection and reconnect counters.
+    pub fn supervisor_stats(&self) -> SupervisorStats {
+        self.shared.stats()
+    }
+
+    /// Timestamped health snapshot for detecting wedged streams.
+    pub fn health(&self) -> PlantHealthSnapshot {
+        self.shared.health()
+    }
+
+    /// Subscribe to lifecycle events.
+    pub fn subscribe_events(&self) -> broadcast::Receiver<SupervisorEvent> {
+        self.shared.subscribe_events()
+    }
+
     /// Ask which Rithmic systems the gateway offers. Works before login.
     ///
     /// The reply is a [`RithmicMessage::ResponseRithmicSystemInfo`].

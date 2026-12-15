@@ -54,6 +54,7 @@ async fn subscribe_through_the_handle_after_close_requested_reports_connection_c
         sender: command_sender,
         subscription_receiver: subscription_sender.subscribe(),
         subscription_sender,
+        shared: SupervisorShared::new("ticker_plant"),
     };
 
     let actor = tokio::spawn(async move { plant.run().await });
@@ -103,6 +104,7 @@ fn test_handle() -> (RithmicTickerPlantHandle, mpsc::Receiver<TickerPlantCommand
         sender,
         subscription_receiver,
         subscription_sender,
+        shared: SupervisorShared::new("ticker_plant"),
     };
 
     (handle, command_receiver)
@@ -145,6 +147,7 @@ async fn a_login_whose_caller_stops_waiting_still_heartbeats() {
         sender: command_sender,
         subscription_receiver: subscription_sender.subscribe(),
         subscription_sender,
+        shared: SupervisorShared::new("ticker_plant"),
     };
 
     let actor = tokio::spawn(async move { plant.run().await });

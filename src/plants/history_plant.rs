@@ -1,4 +1,4 @@
-use std::convert::Infallible;
+use std::{convert::Infallible, sync::Arc};
 use tracing::{error, info};
 
 use tokio::{
@@ -11,6 +11,7 @@ use crate::{
     api::receiver_api::RithmicResponse,
     config::{LoginConfig, RithmicConfig},
     error::RithmicError,
+    health::PlantHealthSnapshot,
     plants::{
         actor::Plant,
         await_all_responses, await_first_response,
@@ -21,6 +22,7 @@ use crate::{
         messages::RithmicMessage, request_login::SysInfraType, request_tick_bar_update,
         request_time_bar_update,
     },
+    supervisor::{ReconnectPolicy, SupervisorEvent, SupervisorShared, SupervisorStats},
     types::{
         TickBarReplayRequest, TimeBarReplayRequest, TimeBarType, VolumeProfileMinuteBarsRequest,
     },
@@ -218,6 +220,7 @@ pub struct RithmicHistoryPlant {
     pub(crate) connection_handle: JoinHandle<()>,
     sender: mpsc::Sender<HistoryPlantCommand>,
     subscription_sender: broadcast::Sender<RithmicResponse>,
+    shared: Arc<SupervisorShared>,
 }
 
 impl RithmicHistoryPlant {
@@ -243,6 +246,50 @@ impl RithmicHistoryPlant {
         config: &RithmicConfig,
         strategy: ConnectStrategy,
     ) -> Result<RithmicHistoryPlant, RithmicError> {
+        Self::connect_inner(config, strategy, None).await
+    }
+
+    /// Connect with opt-in reconnection supervision.
+    pub async fn connect_with_supervisor(
+        config: &RithmicConfig,
+        strategy: ConnectStrategy,
+        policy: ReconnectPolicy,
+    ) -> Result<RithmicHistoryPlant, RithmicError> {
+        Self::connect_inner(config, strategy, Some(policy)).await
+    }
+
+    /// Alias for [`Self::connect_with_supervisor`].
+    pub async fn connect_supervised(
+        config: &RithmicConfig,
+        strategy: ConnectStrategy,
+        policy: ReconnectPolicy,
+    ) -> Result<RithmicHistoryPlant, RithmicError> {
+        Self::connect_with_supervisor(config, strategy, policy).await
+    }
+
+    /// Alias for [`Self::connect_with_supervisor`].
+    pub async fn connect_with_policy(
+        config: &RithmicConfig,
+        strategy: ConnectStrategy,
+        policy: ReconnectPolicy,
+    ) -> Result<RithmicHistoryPlant, RithmicError> {
+        Self::connect_with_supervisor(config, strategy, policy).await
+    }
+
+    /// Alias for [`Self::connect_with_supervisor`].
+    pub async fn connect_with_reconnect(
+        config: &RithmicConfig,
+        strategy: ConnectStrategy,
+        policy: ReconnectPolicy,
+    ) -> Result<RithmicHistoryPlant, RithmicError> {
+        Self::connect_with_supervisor(config, strategy, policy).await
+    }
+
+    async fn connect_inner(
+        config: &RithmicConfig,
+        strategy: ConnectStrategy,
+        policy: Option<ReconnectPolicy>,
+    ) -> Result<RithmicHistoryPlant, RithmicError> {
         let (req_tx, req_rx) = mpsc::channel::<HistoryPlantCommand>(32);
 
         let capacity = config
@@ -251,8 +298,23 @@ impl RithmicHistoryPlant {
 
         let (sub_tx, _sub_rx) = broadcast::channel::<RithmicResponse>(capacity);
 
-        let mut history_plant =
-            Plant::new(HistoryPlant, req_rx, sub_tx.clone(), config, strategy).await?;
+        let mut history_plant = match policy {
+            Some(policy) => {
+                let shared = SupervisorShared::new(HistoryPlant::SOURCE);
+                Plant::new_supervised(
+                    HistoryPlant,
+                    req_rx,
+                    sub_tx.clone(),
+                    config,
+                    strategy,
+                    policy,
+                    shared,
+                )
+                .await?
+            }
+            None => Plant::new(HistoryPlant, req_rx, sub_tx.clone(), config, strategy).await?,
+        };
+        let shared = history_plant.shared.clone();
 
         let connection_handle = tokio::spawn(async move {
             history_plant.run().await;
@@ -262,6 +324,7 @@ impl RithmicHistoryPlant {
             connection_handle,
             sender: req_tx,
             subscription_sender: sub_tx,
+            shared,
         })
     }
 }
@@ -275,6 +338,31 @@ impl RithmicHistoryPlant {
         self.connection_handle.await
     }
 
+    /// True while the plant is logged in and ready.
+    pub fn is_connected(&self) -> bool {
+        self.shared.is_connected()
+    }
+
+    /// Connection and reconnect counters.
+    pub fn supervisor_stats(&self) -> SupervisorStats {
+        self.shared.stats()
+    }
+
+    /// Alias for [`Self::supervisor_stats`].
+    pub fn stats(&self) -> SupervisorStats {
+        self.shared.stats()
+    }
+
+    /// Subscribe to lifecycle events (`Connected`, `Disconnected`, `Fatal`).
+    pub fn subscribe_events(&self) -> broadcast::Receiver<SupervisorEvent> {
+        self.shared.subscribe_events()
+    }
+
+    /// Timestamped health snapshot for detecting wedged streams.
+    pub fn health(&self) -> PlantHealthSnapshot {
+        self.shared.health()
+    }
+
     /// Get a handle to log in, load history and subscribe to live bars.
     ///
     /// Every handle talks to the same connection. Each gets its own
@@ -285,6 +373,7 @@ impl RithmicHistoryPlant {
             sender: self.sender.clone(),
             subscription_receiver: self.subscription_sender.subscribe(),
             subscription_sender: self.subscription_sender.clone(),
+            shared: Arc::clone(&self.shared),
         }
     }
 }
@@ -423,6 +512,7 @@ impl PlantKind for HistoryPlant {
 pub struct RithmicHistoryPlantHandle {
     sender: mpsc::Sender<HistoryPlantCommand>,
     subscription_sender: broadcast::Sender<RithmicResponse>,
+    shared: Arc<SupervisorShared>,
 
     /// Live bars from the `subscribe_*` methods, and connection events.
     ///
@@ -444,6 +534,36 @@ impl std::fmt::Debug for RithmicHistoryPlantHandle {
 }
 
 impl RithmicHistoryPlantHandle {
+    /// True while the plant is logged in and ready.
+    pub fn is_connected(&self) -> bool {
+        self.shared.is_connected()
+    }
+
+    /// Connection and reconnect counters.
+    pub fn supervisor_stats(&self) -> SupervisorStats {
+        self.shared.stats()
+    }
+
+    /// Alias for [`Self::supervisor_stats`].
+    pub fn stats(&self) -> SupervisorStats {
+        self.shared.stats()
+    }
+
+    /// Subscribe to lifecycle events (`Connected`, `Disconnected`, `Fatal`).
+    pub fn subscribe_events(&self) -> broadcast::Receiver<SupervisorEvent> {
+        self.shared.subscribe_events()
+    }
+
+    /// Timestamped health snapshot for detecting wedged streams.
+    pub fn health(&self) -> PlantHealthSnapshot {
+        self.shared.health()
+    }
+
+    /// Record a subscriber lag on the plant's health counters.
+    pub fn record_lag(&self, skipped: u64) {
+        self.shared.health_state().record_lag(skipped);
+    }
+
     /// Ask the server which Rithmic systems it offers.
     ///
     /// The reply is a [`RithmicMessage::ResponseRithmicSystemInfo`] listing
@@ -1176,6 +1296,7 @@ impl Clone for RithmicHistoryPlantHandle {
             sender: self.sender.clone(),
             subscription_receiver: self.subscription_sender.subscribe(),
             subscription_sender: self.subscription_sender.clone(),
+            shared: Arc::clone(&self.shared),
         }
     }
 }
