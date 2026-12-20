@@ -820,7 +820,7 @@ impl RithmicSenderApi {
             symbol: Some(request.symbol),
             bar_type: Some(bar_type.into()),
             bar_sub_type: Some(BarSubType::Regular.into()),
-            bar_type_specifier: Some(request.bar_type_specifier),
+            bar_type_specifier: Some(request.bar_type_specifier.trim().to_string()),
             start_index: Some(request.start_time_sec),
             finish_index: Some(request.end_time_sec),
             direction: Some(Direction::First.into()),
@@ -3536,14 +3536,6 @@ mod tests {
             (
                 206,
                 api.request_tick_bar_replay(&TickBarReplayRequest::default()),
-            ),
-            (
-                206,
-                api.request_range_bar_replay(&BarReplayRequest::default()),
-            ),
-            (
-                206,
-                api.request_volume_bar_replay(&BarReplayRequest::default()),
             ),
             (
                 208,

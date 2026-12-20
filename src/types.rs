@@ -1209,7 +1209,8 @@ pub struct BarReplayRequest {
     pub symbol: String,
     /// The exchange code, e.g. `"CME"`.
     pub exchange: String,
-    /// The bar size, as the string Rithmic expects. Sent as given.
+    /// The bar size as a string, e.g. `"500"`. Spaces at either end are removed
+    /// before sending. The unit for range bars is unconfirmed, so check a replay.
     pub bar_type_specifier: String,
     /// Start of the window as a Unix timestamp in seconds.
     pub start_time_sec: i32,
@@ -1241,7 +1242,7 @@ impl BarReplayRequest {
         self
     }
 
-    /// The bar size, as the string Rithmic expects.
+    /// The bar size as a string. See the field of the same name.
     pub fn bar_type_specifier(mut self, bar_type_specifier: impl Into<String>) -> Self {
         self.bar_type_specifier = bar_type_specifier.into();
         self

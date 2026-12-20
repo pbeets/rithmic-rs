@@ -311,7 +311,7 @@ async fn range_and_volume_replays_send_the_selected_type_and_return_the_bars() {
         assert_eq!(sent.template_id, 206);
         assert_eq!(sent.bar_type, Some(bar_type.into()));
         assert_eq!(sent.bar_sub_type, Some(BarSubType::Regular.into()));
-        assert_eq!(sent.bar_type_specifier.as_deref(), Some(specifier));
+        assert_eq!(sent.bar_type_specifier.as_deref(), Some(specifier.trim()));
         assert_eq!(sent.direction, Some(Direction::First.into()));
         assert_eq!(sent.time_order, Some(TimeOrder::Forwards.into()));
         assert_eq!(sent.symbol.as_deref(), Some("ESZ6"));

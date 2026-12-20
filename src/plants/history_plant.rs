@@ -118,10 +118,11 @@ impl ReplayQuery {
 /// The `Vec` has three quirks:
 ///
 /// - **An end marker carries no bar.** It has the same message type as the
-///   data frames, with empty `data_bar_ssboe` for ticks or no `marker` for
-///   time bars. Check its [`error`](RithmicResponse::error) for a replay
-///   the server ended early. With `complete_past`, the last entry can be a
-///   data bar whose [`has_more`](RithmicResponse::has_more) is still true.
+///   data frames, with empty `data_bar_ssboe` for tick, range and volume bars
+///   or no `marker` for time bars. Check its
+///   [`error`](RithmicResponse::error) for a replay the server ended early.
+///   With `complete_past`, the last entry can be a data bar whose
+///   [`has_more`](RithmicResponse::has_more) is still true.
 /// - **Times are Unix seconds as `i32`,** both going in and coming back. This
 ///   is Rithmic's own type and it overflows in 2038. Daily and weekly time bars
 ///   are the exception: they use `YYYYMMDD` dates; see
