@@ -22,7 +22,8 @@ use crate::{
         request_time_bar_update,
     },
     types::{
-        TickBarReplayRequest, TimeBarReplayRequest, TimeBarType, VolumeProfileMinuteBarsRequest,
+        BarReplayRequest, TickBarReplayRequest, TimeBarReplayRequest, TimeBarType,
+        VolumeProfileMinuteBarsRequest,
     },
 };
 
@@ -71,6 +72,8 @@ pub(crate) enum ReplayQuery {
     Time(TimeBarReplayRequest),
     Tick(TickBarReplayRequest),
     Volume(VolumeProfileMinuteBarsRequest),
+    RangeBar(BarReplayRequest),
+    VolumeBar(BarReplayRequest),
 }
 
 impl ReplayQuery {
@@ -78,7 +81,7 @@ impl ReplayQuery {
         match self {
             ReplayQuery::Time(query) => query.complete_past,
             ReplayQuery::Tick(query) => query.complete_past,
-            ReplayQuery::Volume(_) => None,
+            ReplayQuery::Volume(_) | ReplayQuery::RangeBar(_) | ReplayQuery::VolumeBar(_) => None,
         }
     }
 }
@@ -115,10 +118,11 @@ impl ReplayQuery {
 /// The `Vec` has three quirks:
 ///
 /// - **An end marker carries no bar.** It has the same message type as the
-///   data frames, with empty `data_bar_ssboe` for ticks or no `marker` for
-///   time bars. Check its [`error`](RithmicResponse::error) for a replay
-///   the server ended early. With `complete_past`, the last entry can be a
-///   data bar whose [`has_more`](RithmicResponse::has_more) is still true.
+///   data frames, with empty `data_bar_ssboe` for tick, range and volume bars
+///   or no `marker` for time bars. Check its
+///   [`error`](RithmicResponse::error) for a replay the server ended early.
+///   With `complete_past`, the last entry can be a data bar whose
+///   [`has_more`](RithmicResponse::has_more) is still true.
 /// - **Times are Unix seconds as `i32`,** both going in and coming back. This
 ///   is Rithmic's own type and it overflows in 2038. Daily and weekly time bars
 ///   are the exception: they use `YYYYMMDD` dates; see
@@ -136,6 +140,8 @@ impl ReplayQuery {
 /// | Individual trades | [`load_ticks_all`] | one per trade |
 /// | Bars of N trades | [`load_tick_bars`] / [`load_tick_bars_all`] | one per N trades |
 /// | Bars of a fixed duration | [`load_time_bars`] / [`load_time_bars_all`] | one per interval |
+/// | Range bars | [`load_range_bar_replay`] | one per range bar |
+/// | Volume bars | [`load_volume_bar_replay`] | one per volume bar |
 /// | Volume traded at each price | [`load_volume_profile_minute_bars`] | one per minute |
 /// | Tick bars from a [`TickBarReplayRequest`] | [`load_tick_bar_replay`] | one per N trades |
 /// | Time bars from a [`TimeBarReplayRequest`] | [`load_time_bar_replay`] | one per interval |
@@ -158,6 +164,8 @@ impl ReplayQuery {
 /// [`load_tick_bars_all`]: RithmicHistoryPlantHandle::load_tick_bars_all
 /// [`load_time_bars`]: RithmicHistoryPlantHandle::load_time_bars
 /// [`load_time_bars_all`]: RithmicHistoryPlantHandle::load_time_bars_all
+/// [`load_range_bar_replay`]: RithmicHistoryPlantHandle::load_range_bar_replay
+/// [`load_volume_bar_replay`]: RithmicHistoryPlantHandle::load_volume_bar_replay
 /// [`load_volume_profile_minute_bars`]: RithmicHistoryPlantHandle::load_volume_profile_minute_bars
 /// [`load_tick_bar_replay`]: RithmicHistoryPlantHandle::load_tick_bar_replay
 /// [`load_time_bar_replay`]: RithmicHistoryPlantHandle::load_time_bar_replay
@@ -338,6 +346,8 @@ impl PlantKind for HistoryPlant {
                     |api| match query {
                         ReplayQuery::Time(query) => api.request_time_bar_replay(&query),
                         ReplayQuery::Tick(query) => api.request_tick_bar_replay(&query),
+                        ReplayQuery::RangeBar(query) => api.request_range_bar_replay(&query),
+                        ReplayQuery::VolumeBar(query) => api.request_volume_bar_replay(&query),
                         ReplayQuery::Volume(query) => {
                             api.request_volume_profile_minute_bars(&query)
                         }
@@ -677,6 +687,105 @@ impl RithmicHistoryPlantHandle {
         request.validate()?;
 
         self.replay(ReplayQuery::Tick(request)).await
+    }
+
+    /// Load range bars from a [`BarReplayRequest`] you build yourself.
+    ///
+    /// Without [`.resume_bars(true)`](BarReplayRequest::resume_bars), the server
+    /// caps the reply at 10,000 records and gives no sign it did.
+    ///
+    /// For live bars, call
+    /// [`subscribe_range_bar_updates`](Self::subscribe_range_bar_updates).
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// # use rithmic_rs::{BarReplayRequest, RithmicHistoryPlantHandle};
+    /// # async fn example(
+    /// #     handle: RithmicHistoryPlantHandle,
+    /// # ) -> Result<(), Box<dyn std::error::Error>> {
+    /// let request = BarReplayRequest::new()
+    ///     .symbol("ESZ6")
+    ///     .exchange("CME")
+    ///     .bar_type_specifier("10")
+    ///     .start_time_sec(1_750_000_000)
+    ///     .end_time_sec(1_750_003_600)
+    ///     .resume_bars(true);
+    ///
+    /// let bars = handle.load_range_bar_replay(request).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Returns
+    /// One [`RithmicMessage::ResponseTickBarReplay`] per bar, followed by an end
+    /// marker carrying no data. If the server refuses the request, the last
+    /// response has [`error`](RithmicResponse::error) set.
+    ///
+    /// # Errors
+    /// * [`RithmicError::InvalidArgument`] if the request fails
+    ///   [`validate`](BarReplayRequest::validate). Nothing is sent.
+    /// * [`RithmicError::RequestRejected`] if the server refuses to continue a
+    ///   reply it cut short.
+    /// * [`RithmicError::ConnectionClosed`] if the history plant has shut down.
+    pub async fn load_range_bar_replay(
+        &self,
+        request: BarReplayRequest,
+    ) -> Result<Vec<RithmicResponse>, RithmicError> {
+        request.validate()?;
+
+        self.replay(ReplayQuery::RangeBar(request)).await
+    }
+
+    /// Load volume bars from a [`BarReplayRequest`] you build yourself.
+    ///
+    /// For the volume traded at each price, see
+    /// [`load_volume_profile_minute_bars`](Self::load_volume_profile_minute_bars).
+    ///
+    /// Without [`.resume_bars(true)`](BarReplayRequest::resume_bars), the server
+    /// caps the reply at 10,000 records and gives no sign it did.
+    ///
+    /// For live bars, call
+    /// [`subscribe_volume_bar_updates`](Self::subscribe_volume_bar_updates).
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// # use rithmic_rs::{BarReplayRequest, RithmicHistoryPlantHandle};
+    /// # async fn example(
+    /// #     handle: RithmicHistoryPlantHandle,
+    /// # ) -> Result<(), Box<dyn std::error::Error>> {
+    /// let request = BarReplayRequest::new()
+    ///     .symbol("ESZ6")
+    ///     .exchange("CME")
+    ///     .bar_type_specifier("500")
+    ///     .start_time_sec(1_750_000_000)
+    ///     .end_time_sec(1_750_003_600)
+    ///     .resume_bars(true);
+    ///
+    /// let bars = handle.load_volume_bar_replay(request).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Returns
+    /// One [`RithmicMessage::ResponseTickBarReplay`] per bar, followed by an end
+    /// marker carrying no data. If the server refuses the request, the last
+    /// response has [`error`](RithmicResponse::error) set.
+    ///
+    /// # Errors
+    /// * [`RithmicError::InvalidArgument`] if the request fails
+    ///   [`validate`](BarReplayRequest::validate). Nothing is sent.
+    /// * [`RithmicError::RequestRejected`] if the server refuses to continue a
+    ///   reply it cut short.
+    /// * [`RithmicError::ConnectionClosed`] if the history plant has shut down.
+    pub async fn load_volume_bar_replay(
+        &self,
+        request: BarReplayRequest,
+    ) -> Result<Vec<RithmicResponse>, RithmicError> {
+        request.validate()?;
+
+        self.replay(ReplayQuery::VolumeBar(request)).await
     }
 
     /// Load every trade in the window, however many there are.
@@ -1137,6 +1246,100 @@ impl RithmicHistoryPlantHandle {
             exchange,
             bar_type,
             bar_sub_type,
+            bar_type_specifier,
+            request_tick_bar_update::Request::Unsubscribe,
+        )
+        .await
+    }
+
+    /// Start a live feed of regular range bars as they complete.
+    ///
+    /// The acknowledgement comes back from this call, the bars arrive on
+    /// [`subscription_receiver`](Self::subscription_receiver) as
+    /// [`RithmicMessage::TickBar`].
+    ///
+    /// # Arguments
+    /// * `symbol` - The trading symbol, e.g. `"ESZ6"`
+    /// * `exchange` - The exchange code, e.g. `"CME"`
+    /// * `bar_type_specifier` - The bar size as a string
+    pub async fn subscribe_range_bar_updates(
+        &self,
+        symbol: &str,
+        exchange: &str,
+        bar_type_specifier: &str,
+    ) -> Result<RithmicResponse, RithmicError> {
+        self.tick_bar_updates(
+            symbol,
+            exchange,
+            request_tick_bar_update::BarType::RangeBar,
+            request_tick_bar_update::BarSubType::Regular,
+            bar_type_specifier,
+            request_tick_bar_update::Request::Subscribe,
+        )
+        .await
+    }
+
+    /// Stop a feed started by
+    /// [`subscribe_range_bar_updates`](Self::subscribe_range_bar_updates). Pass
+    /// the same arguments you subscribed with.
+    pub async fn unsubscribe_range_bar_updates(
+        &self,
+        symbol: &str,
+        exchange: &str,
+        bar_type_specifier: &str,
+    ) -> Result<RithmicResponse, RithmicError> {
+        self.tick_bar_updates(
+            symbol,
+            exchange,
+            request_tick_bar_update::BarType::RangeBar,
+            request_tick_bar_update::BarSubType::Regular,
+            bar_type_specifier,
+            request_tick_bar_update::Request::Unsubscribe,
+        )
+        .await
+    }
+
+    /// Start a live feed of regular volume bars as they complete.
+    ///
+    /// The acknowledgement comes back from this call, the bars arrive on
+    /// [`subscription_receiver`](Self::subscription_receiver) as
+    /// [`RithmicMessage::TickBar`].
+    ///
+    /// # Arguments
+    /// * `symbol` - The trading symbol, e.g. `"ESZ6"`
+    /// * `exchange` - The exchange code, e.g. `"CME"`
+    /// * `bar_type_specifier` - The bar size as a string
+    pub async fn subscribe_volume_bar_updates(
+        &self,
+        symbol: &str,
+        exchange: &str,
+        bar_type_specifier: &str,
+    ) -> Result<RithmicResponse, RithmicError> {
+        self.tick_bar_updates(
+            symbol,
+            exchange,
+            request_tick_bar_update::BarType::VolumeBar,
+            request_tick_bar_update::BarSubType::Regular,
+            bar_type_specifier,
+            request_tick_bar_update::Request::Subscribe,
+        )
+        .await
+    }
+
+    /// Stop a feed started by
+    /// [`subscribe_volume_bar_updates`](Self::subscribe_volume_bar_updates). Pass
+    /// the same arguments you subscribed with.
+    pub async fn unsubscribe_volume_bar_updates(
+        &self,
+        symbol: &str,
+        exchange: &str,
+        bar_type_specifier: &str,
+    ) -> Result<RithmicResponse, RithmicError> {
+        self.tick_bar_updates(
+            symbol,
+            exchange,
+            request_tick_bar_update::BarType::VolumeBar,
+            request_tick_bar_update::BarSubType::Regular,
             bar_type_specifier,
             request_tick_bar_update::Request::Unsubscribe,
         )
