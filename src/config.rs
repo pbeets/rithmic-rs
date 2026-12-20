@@ -422,6 +422,15 @@ impl RithmicConfig {
     pub fn builder(env: RithmicEnv) -> RithmicConfigBuilder {
         RithmicConfigBuilder::new(env)
     }
+
+    /// A one-line summary safe to log: includes URL/system/user/app identity
+    /// and always redacts the password.
+    pub fn redacted_summary(&self) -> String {
+        format!(
+            "user={:?} system_name={:?} url={:?} env={:?} app={:?}/{:?} password=[REDACTED]",
+            self.user, self.system_name, self.url, self.env, self.app_name, self.app_version
+        )
+    }
 }
 
 /// Builder for a [`RithmicConfig`].
@@ -965,5 +974,9 @@ mod tests {
         );
         // Other fields should still be visible
         assert!(debug_output.contains("my_user"));
+
+        let summary = config.redacted_summary();
+        assert!(!summary.contains("super_secret_password"));
+        assert!(summary.contains("password=[REDACTED]"));
     }
 }

@@ -1,23 +1,26 @@
-use std::convert::Infallible;
+use std::sync::Arc;
 use tokio::sync::{broadcast, mpsc, oneshot};
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 use crate::{
     ConnectStrategy,
     api::receiver_api::RithmicResponse,
     config::{LoginConfig, RithmicConfig},
     error::RithmicError,
+    health::PlantHealthSnapshot,
     plants::{
         actor::Plant,
         await_all_responses, await_first_response,
         kind::{Cx, PlantCommand, PlantKind},
+        tag::answer_caller,
     },
-    request_handler::RequestResult,
+    request_handler::{RequestResult, Responder},
     rti::{
         messages::RithmicMessage, request_depth_by_order_updates, request_login::SysInfraType,
         request_market_data_update::Request, request_market_data_update_by_underlying,
         request_search_symbols,
     },
+    supervisor::{ReconnectPolicy, SupervisorEvent, SupervisorShared, SupervisorStats},
     types::MarketData,
 };
 
@@ -222,6 +225,7 @@ pub struct RithmicTickerPlant {
     pub(crate) connection_handle: tokio::task::JoinHandle<()>,
     sender: mpsc::Sender<TickerPlantCommand>,
     subscription_sender: broadcast::Sender<RithmicResponse>,
+    shared: Arc<SupervisorShared>,
 }
 
 impl RithmicTickerPlant {
@@ -264,6 +268,55 @@ impl RithmicTickerPlant {
         config: &RithmicConfig,
         strategy: ConnectStrategy,
     ) -> Result<RithmicTickerPlant, RithmicError> {
+        Self::connect_inner(config, strategy, None).await
+    }
+
+    /// Connect with opt-in reconnection supervision.
+    ///
+    /// After a transport failure the plant logs out/closes the old socket,
+    /// reconnects with [`ReconnectPolicy`] backoff, logs in again with the
+    /// last accepted [`LoginConfig`], and replays every accepted market-data,
+    /// depth-by-order, by-underlying and front-month subscription.
+    pub async fn connect_with_supervisor(
+        config: &RithmicConfig,
+        strategy: ConnectStrategy,
+        policy: ReconnectPolicy,
+    ) -> Result<RithmicTickerPlant, RithmicError> {
+        Self::connect_inner(config, strategy, Some(policy)).await
+    }
+
+    /// Alias for [`Self::connect_with_supervisor`].
+    pub async fn connect_supervised(
+        config: &RithmicConfig,
+        strategy: ConnectStrategy,
+        policy: ReconnectPolicy,
+    ) -> Result<RithmicTickerPlant, RithmicError> {
+        Self::connect_with_supervisor(config, strategy, policy).await
+    }
+
+    /// Alias for [`Self::connect_with_supervisor`].
+    pub async fn connect_with_policy(
+        config: &RithmicConfig,
+        strategy: ConnectStrategy,
+        policy: ReconnectPolicy,
+    ) -> Result<RithmicTickerPlant, RithmicError> {
+        Self::connect_with_supervisor(config, strategy, policy).await
+    }
+
+    /// Alias for [`Self::connect_with_supervisor`].
+    pub async fn connect_with_reconnect(
+        config: &RithmicConfig,
+        strategy: ConnectStrategy,
+        policy: ReconnectPolicy,
+    ) -> Result<RithmicTickerPlant, RithmicError> {
+        Self::connect_with_supervisor(config, strategy, policy).await
+    }
+
+    async fn connect_inner(
+        config: &RithmicConfig,
+        strategy: ConnectStrategy,
+        policy: Option<ReconnectPolicy>,
+    ) -> Result<RithmicTickerPlant, RithmicError> {
         let (req_tx, req_rx) = mpsc::channel::<TickerPlantCommand>(64);
 
         let capacity = config
@@ -272,8 +325,32 @@ impl RithmicTickerPlant {
 
         let (sub_tx, _sub_rx) = broadcast::channel(capacity);
 
-        let mut ticker_plant =
-            Plant::new(TickerPlant, req_rx, sub_tx.clone(), config, strategy).await?;
+        let mut ticker_plant = match policy {
+            Some(policy) => {
+                let shared = SupervisorShared::new(TickerPlant::SOURCE);
+                Plant::new_supervised(
+                    TickerPlant::default(),
+                    req_rx,
+                    sub_tx.clone(),
+                    config,
+                    strategy,
+                    policy,
+                    shared,
+                )
+                .await?
+            }
+            None => {
+                Plant::new(
+                    TickerPlant::default(),
+                    req_rx,
+                    sub_tx.clone(),
+                    config,
+                    strategy,
+                )
+                .await?
+            }
+        };
+        let shared = ticker_plant.shared.clone();
 
         let connection_handle = tokio::spawn(async move {
             ticker_plant.run().await;
@@ -283,6 +360,7 @@ impl RithmicTickerPlant {
             connection_handle,
             sender: req_tx,
             subscription_sender: sub_tx,
+            shared,
         })
     }
 }
@@ -296,6 +374,31 @@ impl RithmicTickerPlant {
         self.connection_handle.await
     }
 
+    /// True while the plant is logged in and ready.
+    pub fn is_connected(&self) -> bool {
+        self.shared.is_connected()
+    }
+
+    /// Connection and reconnect counters.
+    pub fn supervisor_stats(&self) -> SupervisorStats {
+        self.shared.stats()
+    }
+
+    /// Alias for [`Self::supervisor_stats`].
+    pub fn stats(&self) -> SupervisorStats {
+        self.shared.stats()
+    }
+
+    /// Subscribe to connection lifecycle events.
+    pub fn subscribe_events(&self) -> broadcast::Receiver<SupervisorEvent> {
+        self.shared.subscribe_events()
+    }
+
+    /// Timestamped plant health snapshot for wedged-stream detection.
+    pub fn health(&self) -> PlantHealthSnapshot {
+        self.shared.health()
+    }
+
     /// Get a handle to log in, subscribe and make requests.
     ///
     /// Every handle talks to the same connection. Each gets its own
@@ -306,17 +409,170 @@ impl RithmicTickerPlant {
             sender: self.sender.clone(),
             subscription_sender: self.subscription_sender.clone(),
             subscription_receiver: self.subscription_sender.subscribe(),
+            shared: Arc::clone(&self.shared),
         }
     }
 }
 
-/// The ticker plant's commands. It loads nothing after login.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TickerMarketKey {
+    symbol: String,
+    exchange: String,
+}
+
+#[derive(Debug, Clone)]
+struct TickerMarketEntry {
+    key: TickerMarketKey,
+    data: MarketData,
+}
+
+#[derive(Debug, Clone)]
+struct TickerUnderlyingEntry {
+    underlying_symbol: String,
+    exchange: String,
+    expiration_date: Option<String>,
+    data: MarketData,
+}
+
+#[derive(Debug, Clone)]
+enum TickerSubscriptionAction {
+    MarketData {
+        symbol: String,
+        exchange: String,
+        data: MarketData,
+        subscribe: bool,
+    },
+    DepthByOrder {
+        symbol: String,
+        exchange: String,
+        subscribe: bool,
+    },
+    ByUnderlying {
+        underlying_symbol: String,
+        exchange: String,
+        expiration_date: Option<String>,
+        data: MarketData,
+        subscribe: bool,
+    },
+    FrontMonth {
+        symbol: String,
+        exchange: String,
+        need_updates: bool,
+    },
+}
+
+#[derive(Debug)]
+struct TickerTag {
+    responder: Option<Responder>,
+    action: Option<TickerSubscriptionAction>,
+    replay: bool,
+}
+
+/// The ticker plant's commands, plus the subscription registry used to replay
+/// subscriptions after a supervised reconnect.
 #[derive(Debug, Default)]
-struct TickerPlant;
+struct TickerPlant {
+    market_data: Vec<TickerMarketEntry>,
+    depth_by_order: Vec<TickerMarketKey>,
+    by_underlying: Vec<TickerUnderlyingEntry>,
+    front_month: Vec<TickerMarketKey>,
+}
+
+impl TickerPlant {
+    fn apply_action(&mut self, action: TickerSubscriptionAction) {
+        match action {
+            TickerSubscriptionAction::MarketData {
+                symbol,
+                exchange,
+                data,
+                subscribe,
+            } => {
+                let key = TickerMarketKey { symbol, exchange };
+                if subscribe {
+                    match self.market_data.iter_mut().find(|entry| entry.key == key) {
+                        Some(entry) => entry.data |= data,
+                        None => self.market_data.push(TickerMarketEntry { key, data }),
+                    }
+                } else {
+                    self.market_data.retain_mut(|entry| {
+                        if entry.key != key {
+                            return true;
+                        }
+                        entry.data = entry.data.without(data);
+                        entry.data.bits() != 0
+                    });
+                }
+            }
+
+            TickerSubscriptionAction::DepthByOrder {
+                symbol,
+                exchange,
+                subscribe,
+            } => {
+                let key = TickerMarketKey { symbol, exchange };
+                if subscribe {
+                    if !self.depth_by_order.contains(&key) {
+                        self.depth_by_order.push(key);
+                    }
+                } else {
+                    self.depth_by_order.retain(|entry| entry != &key);
+                }
+            }
+
+            TickerSubscriptionAction::ByUnderlying {
+                underlying_symbol,
+                exchange,
+                expiration_date,
+                data,
+                subscribe,
+            } => {
+                let same = |entry: &TickerUnderlyingEntry| {
+                    entry.underlying_symbol == underlying_symbol
+                        && entry.exchange == exchange
+                        && entry.expiration_date == expiration_date
+                };
+                if subscribe {
+                    match self.by_underlying.iter_mut().find(|entry| same(entry)) {
+                        Some(entry) => entry.data |= data,
+                        None => self.by_underlying.push(TickerUnderlyingEntry {
+                            underlying_symbol,
+                            exchange,
+                            expiration_date,
+                            data,
+                        }),
+                    }
+                } else {
+                    self.by_underlying.retain_mut(|entry| {
+                        if !same(entry) {
+                            return true;
+                        }
+                        entry.data = entry.data.without(data);
+                        entry.data.bits() != 0
+                    });
+                }
+            }
+
+            TickerSubscriptionAction::FrontMonth {
+                symbol,
+                exchange,
+                need_updates,
+            } => {
+                let key = TickerMarketKey { symbol, exchange };
+                if need_updates {
+                    if !self.front_month.contains(&key) {
+                        self.front_month.push(key);
+                    }
+                } else {
+                    self.front_month.retain(|entry| entry != &key);
+                }
+            }
+        }
+    }
+}
 
 impl PlantKind for TickerPlant {
     type Command = TickerPlantCommand;
-    type Tag = Infallible;
+    type Tag = TickerTag;
 
     const SOURCE: &'static str = "ticker_plant";
     const INFRA: SysInfraType = SysInfraType::TickerPlant;
@@ -346,7 +602,105 @@ impl PlantKind for TickerPlant {
         }
     }
 
-    fn on_command(&mut self, command: TickerPlantCommand, cx: &mut Cx<'_, Infallible>) {
+    fn after_ready(&mut self, cx: &mut Cx<'_, TickerTag>) {
+        let market_data = self.market_data.clone();
+        for entry in market_data {
+            let TickerMarketEntry { key, data } = entry;
+            cx.send(
+                |api| {
+                    api.request_market_data_update(
+                        &key.symbol,
+                        &key.exchange,
+                        data,
+                        Request::Subscribe,
+                    )
+                },
+                TickerTag {
+                    responder: None,
+                    action: Some(TickerSubscriptionAction::MarketData {
+                        symbol: key.symbol.clone(),
+                        exchange: key.exchange.clone(),
+                        data,
+                        subscribe: true,
+                    }),
+                    replay: true,
+                },
+            );
+        }
+
+        for key in self.depth_by_order.clone() {
+            cx.send(
+                |api| {
+                    api.request_depth_by_order_updates(
+                        &key.symbol,
+                        &key.exchange,
+                        request_depth_by_order_updates::Request::Subscribe,
+                    )
+                },
+                TickerTag {
+                    responder: None,
+                    action: Some(TickerSubscriptionAction::DepthByOrder {
+                        symbol: key.symbol.clone(),
+                        exchange: key.exchange.clone(),
+                        subscribe: true,
+                    }),
+                    replay: true,
+                },
+            );
+        }
+
+        for entry in self.by_underlying.clone() {
+            let TickerUnderlyingEntry {
+                underlying_symbol,
+                exchange,
+                expiration_date,
+                data,
+            } = entry;
+            cx.send(
+                |api| {
+                    api.request_market_data_update_by_underlying(
+                        &underlying_symbol,
+                        &exchange,
+                        expiration_date.as_deref(),
+                        data,
+                        request_market_data_update_by_underlying::Request::Subscribe,
+                    )
+                },
+                TickerTag {
+                    responder: None,
+                    action: Some(TickerSubscriptionAction::ByUnderlying {
+                        underlying_symbol: underlying_symbol.clone(),
+                        exchange: exchange.clone(),
+                        expiration_date: expiration_date.clone(),
+                        data,
+                        subscribe: true,
+                    }),
+                    replay: true,
+                },
+            );
+        }
+
+        for key in self.front_month.clone() {
+            cx.send(
+                |api| api.request_front_month_contract(&key.symbol, &key.exchange, true),
+                TickerTag {
+                    responder: None,
+                    action: Some(TickerSubscriptionAction::FrontMonth {
+                        symbol: key.symbol.clone(),
+                        exchange: key.exchange.clone(),
+                        need_updates: true,
+                    }),
+                    replay: true,
+                },
+            );
+        }
+    }
+
+    fn on_connection_reset(&mut self) {
+        // The subscription registry intentionally survives reconnects.
+    }
+
+    fn on_command(&mut self, command: TickerPlantCommand, cx: &mut Cx<'_, TickerTag>) {
         match command {
             TickerPlantCommand::Subscribe {
                 symbol,
@@ -354,20 +708,43 @@ impl PlantKind for TickerPlant {
                 data,
                 request_type,
                 response_sender,
-            } => cx.send_for(
-                |api| api.request_market_data_update(&symbol, &exchange, data, request_type),
-                response_sender,
-            ),
+            } => {
+                let subscribe = request_type == Request::Subscribe;
+                cx.send(
+                    |api| api.request_market_data_update(&symbol, &exchange, data, request_type),
+                    TickerTag {
+                        responder: Some(response_sender),
+                        action: Some(TickerSubscriptionAction::MarketData {
+                            symbol: symbol.clone(),
+                            exchange: exchange.clone(),
+                            data,
+                            subscribe,
+                        }),
+                        replay: false,
+                    },
+                );
+            }
 
             TickerPlantCommand::SubscribeOrderBook {
                 symbol,
                 exchange,
                 request_type,
                 response_sender,
-            } => cx.send_for(
-                |api| api.request_depth_by_order_updates(&symbol, &exchange, request_type),
-                response_sender,
-            ),
+            } => {
+                let subscribe = request_type == request_depth_by_order_updates::Request::Subscribe;
+                cx.send(
+                    |api| api.request_depth_by_order_updates(&symbol, &exchange, request_type),
+                    TickerTag {
+                        responder: Some(response_sender),
+                        action: Some(TickerSubscriptionAction::DepthByOrder {
+                            symbol: symbol.clone(),
+                            exchange: exchange.clone(),
+                            subscribe,
+                        }),
+                        replay: false,
+                    },
+                );
+            }
 
             TickerPlantCommand::RequestDepthByOrderSnapshot {
                 symbol,
@@ -429,18 +806,32 @@ impl PlantKind for TickerPlant {
                 data,
                 request_type,
                 response_sender,
-            } => cx.send_for(
-                |api| {
-                    api.request_market_data_update_by_underlying(
-                        &underlying_symbol,
-                        &exchange,
-                        expiration_date.as_deref(),
-                        data,
-                        request_type,
-                    )
-                },
-                response_sender,
-            ),
+            } => {
+                let subscribe =
+                    request_type == request_market_data_update_by_underlying::Request::Subscribe;
+                cx.send(
+                    |api| {
+                        api.request_market_data_update_by_underlying(
+                            &underlying_symbol,
+                            &exchange,
+                            expiration_date.as_deref(),
+                            data,
+                            request_type,
+                        )
+                    },
+                    TickerTag {
+                        responder: Some(response_sender),
+                        action: Some(TickerSubscriptionAction::ByUnderlying {
+                            underlying_symbol: underlying_symbol.clone(),
+                            exchange: exchange.clone(),
+                            expiration_date: expiration_date.clone(),
+                            data,
+                            subscribe,
+                        }),
+                        replay: false,
+                    },
+                );
+            }
 
             TickerPlantCommand::GetTickSizeTypeTable {
                 tick_size_type,
@@ -491,10 +882,22 @@ impl PlantKind for TickerPlant {
                 exchange,
                 need_updates,
                 response_sender,
-            } => cx.send_for(
-                |api| api.request_front_month_contract(&symbol, &exchange, need_updates),
-                response_sender,
-            ),
+            } => {
+                let action = need_updates.then(|| TickerSubscriptionAction::FrontMonth {
+                    symbol: symbol.clone(),
+                    exchange: exchange.clone(),
+                    need_updates,
+                });
+
+                cx.send(
+                    |api| api.request_front_month_contract(&symbol, &exchange, need_updates),
+                    TickerTag {
+                        responder: Some(response_sender),
+                        action,
+                        replay: false,
+                    },
+                );
+            }
 
             TickerPlantCommand::GetSystemGatewayInfo {
                 system_name,
@@ -514,8 +917,31 @@ impl PlantKind for TickerPlant {
         }
     }
 
-    fn on_reply(&mut self, tag: Infallible, _reply: RequestResult) {
-        match tag {}
+    fn on_reply(&mut self, tag: TickerTag, reply: RequestResult) {
+        let accepted = reply
+            .as_ref()
+            .ok()
+            .and_then(|frames| frames.first())
+            .is_some_and(|frame| frame.error.is_none());
+
+        if accepted {
+            if let Some(action) = tag.action {
+                self.apply_action(action);
+            }
+        } else if tag.replay {
+            match &reply {
+                Ok(frames) => {
+                    if let Some(error) = frames.iter().find_map(|frame| frame.error.as_ref()) {
+                        warn!("ticker_plant: replayed subscription rejected: {error}");
+                    }
+                }
+                Err(error) => warn!("ticker_plant: replayed subscription failed: {error}"),
+            }
+        }
+
+        if let Some(responder) = tag.responder {
+            answer_caller(responder, reply);
+        }
     }
 }
 
@@ -546,6 +972,7 @@ impl PlantKind for TickerPlant {
 pub struct RithmicTickerPlantHandle {
     sender: mpsc::Sender<TickerPlantCommand>,
     subscription_sender: broadcast::Sender<RithmicResponse>,
+    shared: Arc<SupervisorShared>,
 
     /// Market data updates and connection events.
     ///
@@ -566,6 +993,36 @@ impl std::fmt::Debug for RithmicTickerPlantHandle {
 }
 
 impl RithmicTickerPlantHandle {
+    /// True while the plant is logged in and ready.
+    pub fn is_connected(&self) -> bool {
+        self.shared.is_connected()
+    }
+
+    /// Connection and reconnect counters.
+    pub fn supervisor_stats(&self) -> SupervisorStats {
+        self.shared.stats()
+    }
+
+    /// Alias for [`Self::supervisor_stats`].
+    pub fn stats(&self) -> SupervisorStats {
+        self.shared.stats()
+    }
+
+    /// Subscribe to lifecycle events (`Connected`, `Disconnected`, `Fatal`).
+    pub fn subscribe_events(&self) -> broadcast::Receiver<SupervisorEvent> {
+        self.shared.subscribe_events()
+    }
+
+    /// Timestamped health snapshot for detecting wedged streams.
+    pub fn health(&self) -> PlantHealthSnapshot {
+        self.shared.health()
+    }
+
+    /// Record a subscriber lag on the plant's health counters.
+    pub fn record_lag(&self, skipped: u64) {
+        self.shared.health_state().record_lag(skipped);
+    }
+
     /// Ask the server which Rithmic systems it offers.
     ///
     /// The reply is a [`RithmicMessage::ResponseRithmicSystemInfo`] listing
@@ -1198,6 +1655,30 @@ impl RithmicTickerPlantHandle {
         await_first_response(rx).await
     }
 
+    /// Typed instrument reference data, including `instrument_type`, tick size
+    /// and point value. Useful for the history helper's instrument-type check.
+    pub async fn get_instrument_info(
+        &self,
+        symbol: &str,
+        exchange: &str,
+    ) -> Result<crate::util::InstrumentInfo, RithmicError> {
+        let response = self.get_reference_data(symbol, exchange).await?;
+
+        if let Some(error) = response.error {
+            return Err(error);
+        }
+
+        match &response.message {
+            RithmicMessage::ResponseReferenceData(data) => {
+                crate::util::InstrumentInfo::try_from(data)
+                    .map_err(|error| RithmicError::ProtocolError(error.to_string()))
+            }
+            _ => Err(RithmicError::ProtocolError(
+                "expected ResponseReferenceData from get_reference_data".to_string(),
+            )),
+        }
+    }
+
     /// Get the current front month contract for a product.
     ///
     /// The contract's symbol is in the reply's `trading_symbol`.
@@ -1281,6 +1762,7 @@ impl Clone for RithmicTickerPlantHandle {
             sender: self.sender.clone(),
             subscription_receiver: self.subscription_sender.subscribe(),
             subscription_sender: self.subscription_sender.clone(),
+            shared: Arc::clone(&self.shared),
         }
     }
 }

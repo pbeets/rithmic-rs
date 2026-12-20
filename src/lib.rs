@@ -321,6 +321,9 @@ pub mod config;
 /// Error types for plant handle methods.
 pub mod error;
 
+/// Lock-free plant health timestamps and lag counters.
+pub mod health;
+
 mod ping_manager;
 
 /// Specialized clients ("plants") for different Rithmic services.
@@ -349,6 +352,12 @@ mod request_handler;
 #[allow(missing_docs)]
 pub mod rti;
 
+/// Opt-in reconnection supervision, backoff policy and lifecycle events.
+pub mod supervisor;
+
+/// Alias module re-exporting [`supervisor`].
+pub mod reconnect;
+
 /// High-level trading and agreement types with optional serde support.
 pub mod types;
 
@@ -363,6 +372,12 @@ pub use prost;
 
 pub use config::{ConfigError, RithmicAccount, RithmicConfig, RithmicConfigBuilder, RithmicEnv};
 pub use error::{RithmicError, RithmicRequestError};
+pub use health::{PlantHealth, PlantHealthSnapshot};
+pub use supervisor::{
+    ConnectionEvent, ConnectionStats, LoginFailure, ReconnectEvent, ReconnectPolicy,
+    ReconnectStats, ReconnectSupervisor, SupervisorEvent, SupervisorPolicy, SupervisorShared,
+    SupervisorStats, SupervisorStatus,
+};
 pub use ws::ConnectStrategy;
 
 pub use api::{
@@ -374,8 +389,17 @@ pub use api::{
 
 pub use plants::{
     history_plant::{RithmicHistoryPlant, RithmicHistoryPlantHandle},
+    history_window::{
+        NormalizedBar, TimeBarsWindow, TimeBarsWindowOptions, check_instrument_type,
+        daily_date_window, unix_seconds_to_yyyymmdd,
+    },
     order_plant::{RithmicOrderPlant, RithmicOrderPlantHandle},
+    order_state::{
+        AccountLoginInfo, ConfirmOptions, FillConfirmation, FillOutcome, OrderQueryOptions,
+        OrderState, OrderStateTracker, classify_fill,
+    },
     pnl_plant::{RithmicPnlPlant, RithmicPnlPlantHandle},
+    pnl_snapshot::{AccountSummaryRow, PositionRow, SnapshotOptions},
     repository_plant::{RithmicRepositoryPlant, RithmicRepositoryPlantHandle},
     subscription::SubscriptionFilter,
     ticker_plant::{RithmicTickerPlant, RithmicTickerPlantHandle},
@@ -392,6 +416,7 @@ pub use types::{
 
 pub use util::{
     InstrumentInfo, InstrumentInfoError, OrderStatus, UnknownTemplateMessage,
+    date::{is_yyyymmdd, unix_to_yyyymmdd, yyyymmdd_to_unix},
     rithmic_to_unix_nanos, rithmic_to_unix_nanos_precise,
 };
 

@@ -1,9 +1,13 @@
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 use tracing::{error, info, warn};
 
 use tokio::{
     sync::{broadcast, mpsc, oneshot},
     task::JoinHandle,
+    time::{Duration, Instant},
 };
 
 use crate::{
@@ -19,10 +23,15 @@ use crate::{
     },
     config::{LoginConfig, RithmicAccount, RithmicConfig},
     error::RithmicError,
+    health::PlantHealthSnapshot,
     plants::{
         actor::Plant,
         await_all_responses, await_first_response,
         kind::{Cx, PlantCommand, PlantKind},
+        order_state::{
+            AccountLoginInfo, ConfirmOptions, FillConfirmation, FillOutcome, OrderQueryOptions,
+            OrderState, OrderStateTracker, build_confirmation, classify_fill,
+        },
         subscription::SubscriptionFilter,
         tag::answer_caller,
         trade_routes::TradeRouteCache,
@@ -32,7 +41,10 @@ use crate::{
         TradeRoute, messages::RithmicMessage, request_easy_to_borrow_list::Request,
         request_login::SysInfraType,
     },
-    types::{EntitlementKind, FillHistoryRange, PlaybackKind, RmsUpdates, SessionConfig},
+    supervisor::{ReconnectPolicy, SupervisorEvent, SupervisorShared, SupervisorStats},
+    types::{
+        EntitlementKind, FillHistoryRange, OrderType, PlaybackKind, RmsUpdates, SessionConfig,
+    },
 };
 
 /// Subscription channel capacity used when the config sets none.
@@ -349,6 +361,7 @@ pub struct RithmicOrderPlant {
     pub(crate) connection_handle: JoinHandle<()>,
     sender: mpsc::Sender<OrderPlantCommand>,
     subscription_sender: broadcast::Sender<RithmicResponse>,
+    shared: Arc<SupervisorShared>,
 }
 
 impl RithmicOrderPlant {
@@ -373,6 +386,51 @@ impl RithmicOrderPlant {
         config: &RithmicConfig,
         strategy: ConnectStrategy,
     ) -> Result<RithmicOrderPlant, RithmicError> {
+        Self::connect_inner(config, strategy, None).await
+    }
+
+    /// Open a supervised connection that reconnects and replays order/bracket
+    /// subscriptions after a transport failure.
+    pub async fn connect_with_supervisor(
+        config: &RithmicConfig,
+        strategy: ConnectStrategy,
+        policy: ReconnectPolicy,
+    ) -> Result<RithmicOrderPlant, RithmicError> {
+        Self::connect_inner(config, strategy, Some(policy)).await
+    }
+
+    /// Alias for [`Self::connect_with_supervisor`].
+    pub async fn connect_supervised(
+        config: &RithmicConfig,
+        strategy: ConnectStrategy,
+        policy: ReconnectPolicy,
+    ) -> Result<RithmicOrderPlant, RithmicError> {
+        Self::connect_with_supervisor(config, strategy, policy).await
+    }
+
+    /// Alias for [`Self::connect_with_supervisor`].
+    pub async fn connect_with_policy(
+        config: &RithmicConfig,
+        strategy: ConnectStrategy,
+        policy: ReconnectPolicy,
+    ) -> Result<RithmicOrderPlant, RithmicError> {
+        Self::connect_with_supervisor(config, strategy, policy).await
+    }
+
+    /// Alias for [`Self::connect_with_supervisor`].
+    pub async fn connect_with_reconnect(
+        config: &RithmicConfig,
+        strategy: ConnectStrategy,
+        policy: ReconnectPolicy,
+    ) -> Result<RithmicOrderPlant, RithmicError> {
+        Self::connect_with_supervisor(config, strategy, policy).await
+    }
+
+    async fn connect_inner(
+        config: &RithmicConfig,
+        strategy: ConnectStrategy,
+        policy: Option<ReconnectPolicy>,
+    ) -> Result<RithmicOrderPlant, RithmicError> {
         let (req_tx, req_rx) = mpsc::channel::<OrderPlantCommand>(64);
 
         let capacity = config
@@ -381,14 +439,32 @@ impl RithmicOrderPlant {
 
         let (sub_tx, _sub_rx) = broadcast::channel(capacity);
 
-        let mut order_plant = Plant::new(
-            OrderPlant::default(),
-            req_rx,
-            sub_tx.clone(),
-            config,
-            strategy,
-        )
-        .await?;
+        let mut order_plant = match policy {
+            Some(policy) => {
+                let shared = SupervisorShared::new(OrderPlant::SOURCE);
+                Plant::new_supervised(
+                    OrderPlant::default(),
+                    req_rx,
+                    sub_tx.clone(),
+                    config,
+                    strategy,
+                    policy,
+                    shared,
+                )
+                .await?
+            }
+            None => {
+                Plant::new(
+                    OrderPlant::default(),
+                    req_rx,
+                    sub_tx.clone(),
+                    config,
+                    strategy,
+                )
+                .await?
+            }
+        };
+        let shared = order_plant.shared.clone();
 
         let connection_handle = tokio::spawn(async move {
             order_plant.run().await;
@@ -398,6 +474,7 @@ impl RithmicOrderPlant {
             connection_handle,
             sender: req_tx,
             subscription_sender: sub_tx,
+            shared,
         })
     }
 }
@@ -409,6 +486,31 @@ impl RithmicOrderPlant {
     /// [`abort`](RithmicOrderPlantHandle::abort), or when the connection drops.
     pub async fn await_shutdown(self) -> Result<(), tokio::task::JoinError> {
         self.connection_handle.await
+    }
+
+    /// True while the plant is logged in and ready.
+    pub fn is_connected(&self) -> bool {
+        self.shared.is_connected()
+    }
+
+    /// Connection and reconnect counters.
+    pub fn supervisor_stats(&self) -> SupervisorStats {
+        self.shared.stats()
+    }
+
+    /// Alias for [`Self::supervisor_stats`].
+    pub fn stats(&self) -> SupervisorStats {
+        self.shared.stats()
+    }
+
+    /// Subscribe to lifecycle events (`Connected`, `Disconnected`, `Fatal`).
+    pub fn subscribe_events(&self) -> broadcast::Receiver<SupervisorEvent> {
+        self.shared.subscribe_events()
+    }
+
+    /// Timestamped health snapshot for detecting wedged streams.
+    pub fn health(&self) -> PlantHealthSnapshot {
+        self.shared.health()
     }
 
     /// Get a handle that sends commands for `account`.
@@ -428,6 +530,7 @@ impl RithmicOrderPlant {
                 account_for_filter,
                 self.subscription_sender.subscribe(),
             ),
+            shared: Arc::clone(&self.shared),
         }
     }
 
@@ -441,6 +544,12 @@ impl RithmicOrderPlant {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OrderSubscriptionKind {
+    OrderUpdates,
+    BracketUpdates,
+}
+
 /// A request the order plant sends for itself.
 #[derive(Debug)]
 enum OrderTag {
@@ -449,6 +558,14 @@ enum OrderTag {
     LoginInfo { caller: Option<Responder> },
     /// The trade routes the plant loads after login, which orders go out on.
     TradeRoutes,
+    /// A subscribe-for-updates request whose acceptance enters the replay
+    /// registry.
+    Subscription {
+        caller: Option<Responder>,
+        kind: OrderSubscriptionKind,
+        account: Arc<RithmicAccount>,
+        replay: bool,
+    },
 }
 
 /// The order plant's commands, and what it loads after login and keeps for
@@ -464,6 +581,33 @@ struct OrderPlant {
     loading_login_info: bool,
     /// The trade routes loaded after login are still outstanding.
     loading_trade_routes: bool,
+    /// Accounts whose order update stream must be restored on reconnect.
+    subscribed_order_updates: Vec<Arc<RithmicAccount>>,
+    /// Accounts whose bracket update stream must be restored on reconnect.
+    subscribed_bracket_updates: Vec<Arc<RithmicAccount>>,
+}
+
+fn same_account(left: &RithmicAccount, right: &RithmicAccount) -> bool {
+    left.fcm_id == right.fcm_id && left.ib_id == right.ib_id && left.account_id == right.account_id
+}
+
+impl OrderPlant {
+    fn record_subscription(
+        registry: &mut Vec<Arc<RithmicAccount>>,
+        account: Arc<RithmicAccount>,
+        subscribe: bool,
+    ) {
+        if subscribe {
+            if !registry
+                .iter()
+                .any(|existing| same_account(existing, &account))
+            {
+                registry.push(account);
+            }
+        } else {
+            registry.retain(|existing| !same_account(existing, &account));
+        }
+    }
 }
 
 impl OrderPlant {
@@ -557,6 +701,41 @@ impl PlantKind for OrderPlant {
         !self.loading_login_info && !self.loading_trade_routes
     }
 
+    fn after_ready(&mut self, cx: &mut Cx<'_, OrderTag>) {
+        for account in self.subscribed_order_updates.clone() {
+            cx.send(
+                |api| api.request_subscribe_for_order_updates(&account),
+                OrderTag::Subscription {
+                    caller: None,
+                    kind: OrderSubscriptionKind::OrderUpdates,
+                    account: Arc::clone(&account),
+                    replay: true,
+                },
+            );
+        }
+
+        for account in self.subscribed_bracket_updates.clone() {
+            cx.send(
+                |api| api.request_subscribe_to_bracket_updates(&account),
+                OrderTag::Subscription {
+                    caller: None,
+                    kind: OrderSubscriptionKind::BracketUpdates,
+                    account: Arc::clone(&account),
+                    replay: true,
+                },
+            );
+        }
+    }
+
+    fn on_connection_reset(&mut self) {
+        // Login-scoped state and routes are reloaded on the new session;
+        // subscription registries survive because the server forgets them.
+        self.login_scope = None;
+        self.trade_routes = TradeRouteCache::default();
+        self.loading_login_info = false;
+        self.loading_trade_routes = false;
+    }
+
     fn on_command(&mut self, command: OrderPlantCommand, cx: &mut Cx<'_, OrderTag>) {
         match command {
             OrderPlantCommand::AccountList { response_sender } => {
@@ -575,17 +754,27 @@ impl PlantKind for OrderPlant {
             OrderPlantCommand::SubscribeOrderUpdates {
                 account,
                 response_sender,
-            } => cx.send_for(
+            } => cx.send(
                 |api| api.request_subscribe_for_order_updates(&account),
-                response_sender,
+                OrderTag::Subscription {
+                    caller: Some(response_sender),
+                    kind: OrderSubscriptionKind::OrderUpdates,
+                    account: Arc::clone(&account),
+                    replay: false,
+                },
             ),
 
             OrderPlantCommand::SubscribeBracketUpdates {
                 account,
                 response_sender,
-            } => cx.send_for(
+            } => cx.send(
                 |api| api.request_subscribe_to_bracket_updates(&account),
-                response_sender,
+                OrderTag::Subscription {
+                    caller: Some(response_sender),
+                    kind: OrderSubscriptionKind::BracketUpdates,
+                    account: Arc::clone(&account),
+                    replay: false,
+                },
             ),
 
             OrderPlantCommand::PlaceBracketOrder {
@@ -1000,6 +1189,53 @@ impl PlantKind for OrderPlant {
                     ),
                 }
             }
+
+            OrderTag::Subscription {
+                caller,
+                kind,
+                account,
+                replay,
+            } => {
+                let accepted = reply
+                    .as_ref()
+                    .ok()
+                    .and_then(|frames| frames.first())
+                    .is_some_and(|frame| frame.error.is_none());
+
+                if accepted {
+                    match kind {
+                        OrderSubscriptionKind::OrderUpdates => Self::record_subscription(
+                            &mut self.subscribed_order_updates,
+                            account,
+                            true,
+                        ),
+                        OrderSubscriptionKind::BracketUpdates => Self::record_subscription(
+                            &mut self.subscribed_bracket_updates,
+                            account,
+                            true,
+                        ),
+                    }
+                } else if replay {
+                    match &reply {
+                        Ok(frames) => {
+                            if let Some(error) =
+                                frames.iter().find_map(|frame| frame.error.as_ref())
+                            {
+                                warn!(
+                                    "order_plant: replayed update subscription rejected: {error}"
+                                );
+                            }
+                        }
+                        Err(error) => {
+                            warn!("order_plant: replayed update subscription failed: {error}")
+                        }
+                    }
+                }
+
+                if let Some(caller) = caller {
+                    answer_caller(caller, reply);
+                }
+            }
         }
     }
 }
@@ -1030,6 +1266,7 @@ impl PlantKind for OrderPlant {
 pub struct RithmicOrderPlantHandle {
     account: Arc<RithmicAccount>,
     sender: mpsc::Sender<OrderPlantCommand>,
+    shared: Arc<SupervisorShared>,
     /// Updates for this handle's account, plus connection health events and
     /// updates that name no account, such as `TradeRoute`.
     pub subscription_receiver: SubscriptionFilter,
@@ -1045,6 +1282,36 @@ impl std::fmt::Debug for RithmicOrderPlantHandle {
 }
 
 impl RithmicOrderPlantHandle {
+    /// True while the plant is logged in and ready.
+    pub fn is_connected(&self) -> bool {
+        self.shared.is_connected()
+    }
+
+    /// Connection and reconnect counters.
+    pub fn supervisor_stats(&self) -> SupervisorStats {
+        self.shared.stats()
+    }
+
+    /// Alias for [`Self::supervisor_stats`].
+    pub fn stats(&self) -> SupervisorStats {
+        self.shared.stats()
+    }
+
+    /// Subscribe to lifecycle events (`Connected`, `Disconnected`, `Fatal`).
+    pub fn subscribe_events(&self) -> broadcast::Receiver<SupervisorEvent> {
+        self.shared.subscribe_events()
+    }
+
+    /// Timestamped health snapshot for detecting wedged streams.
+    pub fn health(&self) -> PlantHealthSnapshot {
+        self.shared.health()
+    }
+
+    /// Record a subscriber lag on the plant's health counters.
+    pub fn record_lag(&self, skipped: u64) {
+        self.shared.health_state().record_lag(skipped);
+    }
+
     /// List the Rithmic systems (such as `Rithmic Paper Trading`) this server
     /// offers, and whether each has aggregated quotes. Does not need a login.
     pub async fn get_system_info(&self) -> Result<RithmicResponse, RithmicError> {
@@ -2267,6 +2534,584 @@ impl RithmicOrderPlantHandle {
         await_first_response(rx).await
     }
 
+    /// Typed account/login information helper.
+    ///
+    /// Returns the fields of [`RithmicMessage::ResponseLoginInfo`] as an
+    /// [`AccountLoginInfo`]. A server refusal is returned as `Err`.
+    pub async fn get_account_login_info(&self) -> Result<AccountLoginInfo, RithmicError> {
+        let response = self.get_login_info().await?;
+
+        if let Some(error) = response.error {
+            return Err(error);
+        }
+
+        match &response.message {
+            RithmicMessage::ResponseLoginInfo(info) => Ok(AccountLoginInfo::from(info)),
+            _ => Err(RithmicError::ProtocolError(
+                "expected ResponseLoginInfo from get_login_info".to_string(),
+            )),
+        }
+    }
+
+    /// Alias for [`Self::get_account_login_info`].
+    pub async fn account_login_info(&self) -> Result<AccountLoginInfo, RithmicError> {
+        self.get_account_login_info().await
+    }
+
+    /// Alias for [`Self::get_account_login_info`].
+    pub async fn login_info(&self) -> Result<AccountLoginInfo, RithmicError> {
+        self.get_account_login_info().await
+    }
+
+    /// Resolve and cache the route an order for `exchange` would use.
+    ///
+    /// Alias for [`Self::trade_route_for`], added for callers that think in
+    /// terms of route resolution.
+    pub async fn resolve_trade_route(&self, exchange: &str) -> Result<String, RithmicError> {
+        self.trade_route_for(exchange).await
+    }
+
+    /// Look up an order by `basket_id` or `exchange_order_id`, replaying open
+    /// orders with [`Self::show_orders`] first.
+    ///
+    /// This is a point-in-time query on a fresh receiver; it does not mutate
+    /// any long-lived tracker. For a continuously updated map, feed the
+    /// subscription stream into [`OrderStateTracker`].
+    pub async fn get_order(&self, order_id: &str) -> Result<Option<OrderState>, RithmicError> {
+        self.get_order_with_options(order_id, OrderQueryOptions::default())
+            .await
+    }
+
+    /// [`Self::get_order`] with explicit lookup deadlines.
+    pub async fn get_order_with_options(
+        &self,
+        order_id: &str,
+        options: OrderQueryOptions,
+    ) -> Result<Option<OrderState>, RithmicError> {
+        if order_id.is_empty() {
+            return Err(RithmicError::InvalidArgument(
+                "order_id must not be empty".to_string(),
+            ));
+        }
+
+        let mut receiver = self.subscription_receiver.resubscribe();
+        let mut tracker = OrderStateTracker::new();
+
+        if options.refresh {
+            let response = self.show_orders().await?;
+
+            if let Some(error) = response.error {
+                if error.is_connection_issue() {
+                    return Err(error);
+                }
+            }
+        }
+
+        let deadline = Instant::now() + options.timeout;
+        let mut last_frame: Option<Instant> = None;
+
+        loop {
+            if let Some(order) = tracker.get_order(order_id) {
+                return Ok(Some(order.clone()));
+            }
+
+            let now = Instant::now();
+            if now >= deadline {
+                return Ok(None);
+            }
+
+            let wake_at = match last_frame {
+                Some(last) => {
+                    let idle_at = last + options.idle_timeout;
+
+                    if now >= idle_at {
+                        return Ok(tracker.get_order(order_id).cloned());
+                    }
+
+                    idle_at.min(deadline)
+                }
+                None => deadline,
+            };
+
+            tokio::select! {
+                _ = tokio::time::sleep_until(wake_at) => {
+                    if Instant::now() >= deadline || last_frame.is_some() {
+                        return Ok(tracker.get_order(order_id).cloned());
+                    }
+                }
+
+                update = receiver.recv() => match update {
+                    Ok(update) => {
+                        if let Some(error) = &update.error {
+                            if error.is_connection_issue() {
+                                return Err(error.clone());
+                            }
+                        }
+
+                        if tracker.apply_response(&update) {
+                            last_frame = Some(Instant::now());
+                        }
+
+                        match &update.message {
+                            RithmicMessage::ConnectionError | RithmicMessage::HeartbeatTimeout => {
+                                return Err(RithmicError::ConnectionClosed);
+                            }
+                            RithmicMessage::ForcedLogout(_) => {
+                                return Err(RithmicError::ForcedLogout(
+                                    "forced logout during order lookup".to_string(),
+                                ));
+                            }
+                            _ => {}
+                        }
+                    }
+
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        self.record_lag(skipped);
+                        continue;
+                    }
+
+                    Err(broadcast::error::RecvError::Closed) => {
+                        return Err(RithmicError::ConnectionClosed);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Refresh a caller-owned tracker with `show_orders` snapshots.
+    pub async fn refresh_order_tracker(
+        &self,
+        tracker: &mut OrderStateTracker,
+        options: OrderQueryOptions,
+    ) -> Result<(), RithmicError> {
+        let mut receiver = self.subscription_receiver.resubscribe();
+
+        if options.refresh {
+            let response = self.show_orders().await?;
+
+            if let Some(error) = response.error {
+                if error.is_connection_issue() {
+                    return Err(error);
+                }
+            }
+        }
+
+        let deadline = Instant::now() + options.timeout;
+        let mut last_frame: Option<Instant> = None;
+
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+
+            let wake_at = match last_frame {
+                Some(last) => {
+                    let idle_at = last + options.idle_timeout;
+
+                    if now >= idle_at {
+                        break;
+                    }
+
+                    idle_at.min(deadline)
+                }
+                None => deadline,
+            };
+
+            tokio::select! {
+                _ = tokio::time::sleep_until(wake_at) => break,
+
+                update = receiver.recv() => match update {
+                    Ok(update) => {
+                        if let Some(error) = &update.error {
+                            if error.is_connection_issue() {
+                                return Err(error.clone());
+                            }
+                        }
+
+                        if tracker.apply_response(&update) {
+                            last_frame = Some(Instant::now());
+                        }
+
+                        match &update.message {
+                            RithmicMessage::ConnectionError | RithmicMessage::HeartbeatTimeout => {
+                                return Err(RithmicError::ConnectionClosed);
+                            }
+                            RithmicMessage::ForcedLogout(_) => {
+                                return Err(RithmicError::ForcedLogout(
+                                    "forced logout during order refresh".to_string(),
+                                ));
+                            }
+                            _ => {}
+                        }
+                    }
+
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        self.record_lag(skipped);
+                        continue;
+                    }
+
+                    Err(broadcast::error::RecvError::Closed) => {
+                        return Err(RithmicError::ConnectionClosed);
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Submit a market order and wait for a full, partial, rejected, cancelled
+    /// or timed-out outcome.
+    ///
+    /// The order's price type is forced to market and any price/trigger is
+    /// cleared. Notifications are collected from a fresh account-filtered
+    /// receiver, so an existing consumer of `subscription_receiver` is not
+    /// disturbed. A `status = "complete"` frame with zero filled quantity is
+    /// classified as [`FillOutcome::Cancelled`], never as a fill.
+    ///
+    /// A connection loss after submission returns `Err`: the order may still
+    /// be working, so reconcile with [`Self::get_order`] before retrying.
+    pub async fn submit_market_and_confirm(
+        &self,
+        order: crate::api::commands::RithmicOrder,
+    ) -> Result<FillConfirmation, RithmicError> {
+        self.submit_market_and_confirm_with_options(order, ConfirmOptions::default())
+            .await
+    }
+
+    /// [`Self::submit_market_and_confirm`] with a timeout and optional
+    /// cancel-on-timeout.
+    pub async fn submit_market_and_confirm_with_options(
+        &self,
+        mut order: crate::api::commands::RithmicOrder,
+        options: ConfirmOptions,
+    ) -> Result<FillConfirmation, RithmicError> {
+        order.price_type = OrderType::Market;
+        order.price = None;
+        order.trigger_price = None;
+        order.validate()?;
+
+        static CONFIRM_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+        if order.user_tag.is_empty() {
+            let n = CONFIRM_COUNTER.fetch_add(1, Ordering::Relaxed);
+            order.user_tag = format!("rithmic-confirm-{n}");
+        }
+
+        let requested_quantity = order.quantity;
+        let user_tag = order.user_tag.clone();
+        let mut receiver = self.subscription_receiver.resubscribe();
+
+        if options.ensure_subscribed {
+            let response = self.subscribe_order_updates().await?;
+
+            if let Some(error) = response.error {
+                return Err(error);
+            }
+        }
+
+        let responses = self.place_order(order.clone()).await?;
+
+        if let Some(error) = responses.iter().find_map(|response| response.error.clone()) {
+            let state = OrderState::from_order(&order);
+            let mut confirmation = build_confirmation(
+                &state,
+                requested_quantity,
+                FillOutcome::Rejected,
+                false,
+                false,
+            );
+            confirmation.reject_reason = Some(error.to_string());
+
+            return Ok(confirmation);
+        }
+
+        let basket_id = responses
+            .iter()
+            .find_map(|response| match &response.message {
+                RithmicMessage::ResponseNewOrder(order) => order.basket_id.clone(),
+                _ => None,
+            });
+
+        let mut tracker = OrderStateTracker::new();
+        let mut initial_state = OrderState::from_order(&order);
+
+        if let Some(id) = &basket_id {
+            initial_state.basket_id = Some(id.clone());
+        }
+
+        tracker.register_order(&initial_state);
+
+        let find_state = |tracker: &OrderStateTracker| -> Option<OrderState> {
+            if let Some(id) = &basket_id {
+                tracker.get_order(id).cloned()
+            } else {
+                tracker.find_by_user_tag(&user_tag).cloned()
+            }
+        };
+
+        let is_complete_outcome = |state: &OrderState, timed_out: bool, cancelled: bool| {
+            state.filled_quantity >= requested_quantity && requested_quantity > 0
+                || state.status.is_terminal()
+                || state.reject_reason.is_some()
+                || timed_out && cancelled
+        };
+
+        let deadline = Instant::now() + options.timeout;
+        let mut cancel_requested = false;
+
+        loop {
+            if let Some(state) = find_state(&tracker) {
+                if state.filled_quantity >= requested_quantity && requested_quantity > 0 {
+                    let outcome = FillOutcome::Full;
+                    return Ok(build_confirmation(
+                        &state,
+                        requested_quantity,
+                        outcome,
+                        false,
+                        cancel_requested,
+                    ));
+                }
+
+                if state.status.is_terminal() || state.reject_reason.is_some() {
+                    let outcome =
+                        classify_fill(&state, requested_quantity, false, cancel_requested);
+                    return Ok(build_confirmation(
+                        &state,
+                        requested_quantity,
+                        outcome,
+                        false,
+                        cancel_requested,
+                    ));
+                }
+            }
+
+            let remaining = deadline.saturating_duration_since(Instant::now());
+
+            if !remaining.is_zero() {
+                match tokio::time::timeout(remaining, receiver.recv()).await {
+                    Ok(Ok(update)) => {
+                        if let Some(error) = &update.error {
+                            if error.is_connection_issue() {
+                                return Err(error.clone());
+                            }
+                        }
+
+                        tracker.apply_response(&update);
+
+                        match &update.message {
+                            RithmicMessage::ConnectionError | RithmicMessage::HeartbeatTimeout => {
+                                return Err(RithmicError::ConnectionClosed);
+                            }
+                            RithmicMessage::ForcedLogout(_) => {
+                                return Err(RithmicError::ForcedLogout(
+                                    "forced logout while confirming order".to_string(),
+                                ));
+                            }
+                            _ => {}
+                        }
+
+                        continue;
+                    }
+
+                    Ok(Err(broadcast::error::RecvError::Lagged(skipped))) => {
+                        self.record_lag(skipped);
+                        continue;
+                    }
+
+                    Ok(Err(broadcast::error::RecvError::Closed)) => {
+                        return Err(RithmicError::ConnectionClosed);
+                    }
+
+                    Err(_) => {}
+                }
+            }
+
+            // Deadline reached. Reconcile once with show_orders so a missed
+            // notification does not turn a fill into a false timeout.
+            if options.reconcile_show_orders {
+                let show = self.show_orders().await;
+
+                match show {
+                    Ok(response) => {
+                        if let Some(error) = response.error {
+                            if error.is_connection_issue() {
+                                return Err(error);
+                            }
+                        }
+                    }
+                    Err(error) if error.is_connection_issue() => return Err(error),
+                    Err(_) => {}
+                }
+
+                let grace_deadline = Instant::now() + options.reconcile_grace;
+
+                loop {
+                    let remaining = grace_deadline.saturating_duration_since(Instant::now());
+
+                    if remaining.is_zero() {
+                        break;
+                    }
+
+                    match tokio::time::timeout(remaining, receiver.recv()).await {
+                        Ok(Ok(update)) => {
+                            if let Some(error) = &update.error {
+                                if error.is_connection_issue() {
+                                    return Err(error.clone());
+                                }
+                            }
+
+                            tracker.apply_response(&update);
+
+                            if let Some(state) = find_state(&tracker) {
+                                if is_complete_outcome(&state, false, cancel_requested) {
+                                    let outcome = classify_fill(
+                                        &state,
+                                        requested_quantity,
+                                        false,
+                                        cancel_requested,
+                                    );
+                                    return Ok(build_confirmation(
+                                        &state,
+                                        requested_quantity,
+                                        outcome,
+                                        false,
+                                        cancel_requested,
+                                    ));
+                                }
+                            }
+                        }
+                        Ok(Err(broadcast::error::RecvError::Lagged(skipped))) => {
+                            self.record_lag(skipped);
+                            continue;
+                        }
+                        Ok(Err(broadcast::error::RecvError::Closed)) => {
+                            return Err(RithmicError::ConnectionClosed);
+                        }
+                        Err(_) => break,
+                    }
+                }
+
+                if let Some(state) = find_state(&tracker) {
+                    if is_complete_outcome(&state, false, cancel_requested) {
+                        let outcome =
+                            classify_fill(&state, requested_quantity, false, cancel_requested);
+                        return Ok(build_confirmation(
+                            &state,
+                            requested_quantity,
+                            outcome,
+                            false,
+                            cancel_requested,
+                        ));
+                    }
+                }
+            }
+
+            let state = find_state(&tracker).unwrap_or_else(|| initial_state.clone());
+            let outcome = classify_fill(&state, requested_quantity, true, cancel_requested);
+
+            if outcome != FillOutcome::Timeout && outcome != FillOutcome::Cancelled {
+                return Ok(build_confirmation(
+                    &state,
+                    requested_quantity,
+                    outcome,
+                    true,
+                    cancel_requested,
+                ));
+            }
+
+            if options.cancel_on_timeout && !cancel_requested {
+                if let Some(id) = state.basket_id.clone().or_else(|| basket_id.clone()) {
+                    let cancel = RithmicCancelOrder::new().id(id).build()?;
+                    let cancel_responses = self.cancel_order(cancel).await?;
+
+                    if let Some(error) = cancel_responses.iter().find_map(|r| r.error.as_ref()) {
+                        if error.is_connection_issue() {
+                            return Err(error.clone());
+                        }
+                    }
+
+                    cancel_requested = true;
+                    let grace_deadline = Instant::now() + options.cancel_grace;
+
+                    loop {
+                        let remaining = grace_deadline.saturating_duration_since(Instant::now());
+
+                        if remaining.is_zero() {
+                            break;
+                        }
+
+                        match tokio::time::timeout(remaining, receiver.recv()).await {
+                            Ok(Ok(update)) => {
+                                if let Some(error) = &update.error {
+                                    if error.is_connection_issue() {
+                                        return Err(error.clone());
+                                    }
+                                }
+
+                                tracker.apply_response(&update);
+
+                                if let Some(state) = find_state(&tracker) {
+                                    let terminal = state.status.is_terminal()
+                                        || state.reject_reason.is_some()
+                                        || state.filled_quantity >= requested_quantity;
+
+                                    if terminal {
+                                        break;
+                                    }
+                                }
+                            }
+                            Ok(Err(broadcast::error::RecvError::Lagged(skipped))) => {
+                                self.record_lag(skipped);
+                                continue;
+                            }
+                            Ok(Err(broadcast::error::RecvError::Closed)) => {
+                                return Err(RithmicError::ConnectionClosed);
+                            }
+                            Err(_) => break,
+                        }
+                    }
+
+                    let state = find_state(&tracker).unwrap_or_else(|| initial_state.clone());
+                    let outcome = classify_fill(&state, requested_quantity, true, cancel_requested);
+
+                    return Ok(build_confirmation(
+                        &state,
+                        requested_quantity,
+                        outcome,
+                        outcome == FillOutcome::Timeout,
+                        cancel_requested,
+                    ));
+                }
+            }
+
+            let state = find_state(&tracker).unwrap_or_else(|| initial_state.clone());
+            let outcome = classify_fill(&state, requested_quantity, true, cancel_requested);
+
+            return Ok(build_confirmation(
+                &state,
+                requested_quantity,
+                outcome,
+                true,
+                cancel_requested,
+            ));
+        }
+    }
+
+    /// Alias for [`Self::submit_market_and_confirm_with_options`].
+    pub async fn submit_market_and_confirm_timeout(
+        &self,
+        order: crate::api::commands::RithmicOrder,
+        timeout: Duration,
+    ) -> Result<FillConfirmation, RithmicError> {
+        self.submit_market_and_confirm_with_options(
+            order,
+            ConfirmOptions::default().timeout(timeout),
+        )
+        .await
+    }
+
     /// # Arguments
     /// * `user` - The username to query exchange permissions for
     pub async fn list_exchange_permissions(
@@ -2293,6 +3138,7 @@ impl Clone for RithmicOrderPlantHandle {
         RithmicOrderPlantHandle {
             account: Arc::clone(&self.account),
             sender: self.sender.clone(),
+            shared: Arc::clone(&self.shared),
             subscription_receiver: self.subscription_receiver.resubscribe(),
         }
     }

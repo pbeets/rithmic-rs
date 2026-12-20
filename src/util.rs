@@ -1,5 +1,6 @@
 //! Utility types for working with Rithmic data.
 
+pub mod date;
 pub mod instrument;
 pub mod order_status;
 pub mod time;

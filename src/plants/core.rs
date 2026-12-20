@@ -42,7 +42,9 @@ use crate::{
         RequestResult, Responder, Resume, ResumeRequest, RithmicRequestHandler, Routed,
     },
     rti::messages::RithmicMessage,
+    supervisor::SupervisorShared,
 };
+use std::sync::Arc;
 
 /// Something a plant reacts to. The I/O loop reads these off the socket, its
 /// timers and its command channel, and reports how each write went.
@@ -76,6 +78,18 @@ pub(crate) enum Event<C> {
         id: &'static str,
         error: RithmicError,
     },
+}
+
+/// Why a plant actor's connection loop stopped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum StopReason {
+    /// The user asked to log out, close or abort; the supervisor must not
+    /// reconnect.
+    Shutdown,
+    /// The server sent a `ForcedLogout` frame.
+    ForcedLogout,
+    /// The transport ended or timed out.
+    ConnectionLost(RithmicError),
 }
 
 /// Something the I/O loop does for the plant, in the order the core gives.
@@ -113,6 +127,9 @@ pub(crate) struct PlantCore<K: PlantKind> {
     pub(crate) request_handler: RithmicRequestHandler<Tag<K::Tag>>,
     pub(crate) sender_api: RithmicSenderApi,
     pub(crate) session: Session,
+    stop_reason: Option<StopReason>,
+    shared: Option<Arc<SupervisorShared>>,
+    connection_attempt: u32,
     effects: Vec<Effect>,
 }
 
@@ -125,8 +142,59 @@ impl<K: PlantKind> PlantCore<K> {
             request_handler: RithmicRequestHandler::new(),
             sender_api: RithmicSenderApi::new(config),
             session: Session::Connected,
+            stop_reason: None,
+            shared: None,
+            connection_attempt: 0,
             effects: Vec::new(),
         }
+    }
+
+    pub(crate) fn set_shared(&mut self, shared: Arc<SupervisorShared>) {
+        self.shared = Some(shared);
+    }
+
+    pub(crate) fn set_connection_attempt(&mut self, attempt: u32) {
+        self.connection_attempt = attempt;
+    }
+
+    /// Send a login request directly (used by the supervisor's automatic
+    /// re-login) and return the effects to carry out.
+    pub(crate) fn start_login(
+        &mut self,
+        config: LoginConfig,
+        response_sender: Responder,
+    ) -> Vec<Effect> {
+        self.login(config, response_sender);
+        mem::take(&mut self.effects)
+    }
+
+    /// Why the last connection loop stopped, if it has.
+    pub(crate) fn stop_reason(&self) -> Option<StopReason> {
+        self.stop_reason.clone()
+    }
+
+    /// The login config of a ready session, if the plant is logged in.
+    pub(crate) fn ready_login_config(&self) -> Option<LoginConfig> {
+        match &self.session {
+            Session::Ready { config, .. } => Some(config.clone()),
+            _ => None,
+        }
+    }
+
+    /// Whether the session is logged in and finished loading.
+    pub(crate) fn is_ready(&self) -> bool {
+        matches!(self.session, Session::Ready { .. })
+    }
+
+    /// Reset the per-connection state before shipping requests on a new
+    /// socket. Plant-kind registries survive; per-connection caches and
+    /// pending work do not.
+    pub(crate) fn reset_for_connection(&mut self) {
+        self.session = Session::Connected;
+        self.stop_reason = None;
+        self.effects.clear();
+        self.request_handler = RithmicRequestHandler::new();
+        self.kind.on_connection_reset();
     }
 
     /// React to `event`, and return what the I/O loop must do about it.
@@ -154,7 +222,9 @@ impl<K: PlantKind> PlantCore<K> {
             Event::SendTimedOut(id) => self.on_send_timed_out(&id),
 
             Event::ConnectionLost { id, error } => {
+                let recorded = error.clone();
                 self.fail_connection_and_drain(id, error);
+                self.record_connection_lost(recorded);
                 self.effects.push(Effect::Stop);
             }
         }
@@ -450,18 +520,37 @@ impl<K: PlantKind> PlantCore<K> {
             return;
         }
 
+        let mut ready_reply: Option<(Vec<Responder>, RithmicResponse)> = None;
+
         match mem::replace(&mut self.session, Session::Connected) {
             Session::Preparing {
                 config,
                 login,
                 requesters,
             } => {
-                answer_requesters(requesters, &Ok(vec![login.clone()]));
-
+                ready_reply = Some((requesters, login.clone()));
                 self.session = Session::Ready { config, login };
             }
 
             other => self.session = other,
+        }
+
+        if let Some((requesters, login)) = ready_reply {
+            // Mark the shared supervisor state before waking login callers so
+            // `handle.login().await; handle.is_connected()` never races.
+            if let Some(shared) = &self.shared {
+                if !shared.is_connected() {
+                    shared.status_connected(self.connection_attempt);
+                }
+            }
+
+            answer_requesters(requesters, &Ok(vec![login]));
+
+            let mut cx = Cx::new(&mut self.sender_api);
+            self.kind.after_ready(&mut cx);
+            let outgoing = cx.into_outgoing();
+
+            self.send_outgoing(outgoing);
         }
     }
 
@@ -500,6 +589,7 @@ impl<K: PlantKind> PlantCore<K> {
         // these. Draining also closes the session.
         self.drain_requests();
         self.emit_connection_health_event("", RithmicError::ConnectionClosed);
+        self.stop_reason = Some(StopReason::ForcedLogout);
         self.effects.push(Effect::Stop);
     }
 
@@ -508,8 +598,10 @@ impl<K: PlantKind> PlantCore<K> {
     fn on_close_received(&mut self) {
         if self.close_requested() {
             self.drain_requests();
+            self.stop_reason.get_or_insert(StopReason::Shutdown);
         } else {
             self.fail_connection_and_drain("", RithmicError::ConnectionClosed);
+            self.record_connection_lost(RithmicError::ConnectionClosed);
         }
 
         self.effects.push(Effect::Stop);
@@ -519,7 +611,11 @@ impl<K: PlantKind> PlantCore<K> {
     /// frame: an unexpected drop.
     fn on_stream_ended(&mut self) {
         error!("{}: WebSocket stream closed unexpectedly (EOF)", K::SOURCE);
+        let closing = self.close_requested();
         self.fail_connection_and_drain("", RithmicError::ConnectionClosed);
+        if !closing {
+            self.record_connection_lost(RithmicError::ConnectionClosed);
+        }
         self.effects.push(Effect::Stop);
     }
 
@@ -532,11 +628,13 @@ impl<K: PlantKind> PlantCore<K> {
                 K::SOURCE
             );
             self.drain_requests();
+            self.stop_reason.get_or_insert(StopReason::Shutdown);
         } else {
             self.fail_connection_and_drain(
                 "websocket_ping_timeout",
                 RithmicError::HeartbeatTimeout,
             );
+            self.record_connection_lost(RithmicError::HeartbeatTimeout);
         }
 
         self.effects.push(Effect::Stop);
@@ -546,6 +644,7 @@ impl<K: PlantKind> PlantCore<K> {
     fn abort(&mut self) {
         info!("{}: abort requested, shutting down immediately", K::SOURCE);
         self.fail_connection_and_drain("", RithmicError::ConnectionClosed);
+        self.stop_reason = Some(StopReason::Shutdown);
         self.effects.push(Effect::Stop);
     }
 
@@ -553,8 +652,15 @@ impl<K: PlantKind> PlantCore<K> {
         // Close the session and drain pending requests immediately so callers
         // are not left waiting for a server close-echo that may never arrive
         // (e.g. on network drop).
+        self.stop_reason.get_or_insert(StopReason::Shutdown);
         self.drain_requests();
         self.effects.push(Effect::SendClose);
+    }
+
+    fn record_connection_lost(&mut self, error: RithmicError) {
+        if !matches!(self.stop_reason, Some(StopReason::Shutdown)) {
+            self.stop_reason = Some(StopReason::ConnectionLost(error));
+        }
     }
 
     /// Log the session in with `config`, or join or answer the login it has.
@@ -633,6 +739,7 @@ impl<K: PlantKind> PlantCore<K> {
         // Close the session before the logout goes out, so a command a cloned
         // handle queues after `Logout` is dropped by the guard in `on_command`.
         // A login still in flight fails now.
+        self.stop_reason.get_or_insert(StopReason::Shutdown);
         self.session.close(Session::Closing);
 
         let (logout_buf, id) = self.sender_api.request_logout();

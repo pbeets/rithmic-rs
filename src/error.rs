@@ -154,6 +154,14 @@ pub enum RithmicError {
     /// in progress or complete on this plant. Nothing was sent. Disconnect and
     /// connect again to log in with another config.
     LoginConflict,
+    /// A helper call waited past its caller-supplied deadline without getting
+    /// the expected data. Nothing was cancelled on the server; reconcile state
+    /// before retrying a mutating request. A request that returned no rows at
+    /// all is distinct from one that timed out.
+    Timeout(String),
+    /// A reconnection supervisor exhausted its attempt budget or gave up after
+    /// a fatal login failure or a forced-logout storm.
+    ReconnectExhausted(String),
 }
 
 impl RithmicError {
@@ -236,6 +244,11 @@ impl fmt::Display for RithmicError {
                     f,
                     "a login with a different config is already on this plant"
                 )
+            }
+
+            RithmicError::Timeout(msg) => write!(f, "timed out: {}", sanitize_for_display(msg)),
+            RithmicError::ReconnectExhausted(msg) => {
+                write!(f, "reconnect exhausted: {}", sanitize_for_display(msg))
             }
         }
     }

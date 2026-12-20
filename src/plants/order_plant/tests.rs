@@ -23,6 +23,7 @@ fn test_handle() -> (RithmicOrderPlantHandle, mpsc::Receiver<OrderPlantCommand>)
     let handle = RithmicOrderPlantHandle {
         account: account.clone(),
         sender,
+        shared: SupervisorShared::new("order_plant"),
         subscription_receiver: SubscriptionFilter::new(account, subscription_receiver),
     };
 
@@ -236,6 +237,7 @@ async fn place_order_through_the_handle_after_close_requested_reports_connection
     let handle = RithmicOrderPlantHandle {
         account: Arc::clone(&account),
         sender: command_sender,
+        shared: SupervisorShared::new("order_plant"),
         subscription_receiver: SubscriptionFilter::new(
             account,
             plant.subscription_sender.subscribe(),
@@ -305,12 +307,14 @@ async fn running_plant() -> (RithmicOrderPlant, TcpStream) {
     plant.core.session = Session::Connected;
 
     let subscription_sender = plant.subscription_sender.clone();
+    let shared = plant.shared.clone();
     let connection_handle = tokio::spawn(async move { plant.run().await });
 
     let plant = RithmicOrderPlant {
         connection_handle,
         sender,
         subscription_sender,
+        shared,
     };
 
     (plant, client)

@@ -20,11 +20,17 @@ pub(crate) mod actor;
 pub(crate) mod core;
 /// Access to historical market data
 pub mod history_plant;
+/// Paginated time-bar windows and normalized bars
+pub mod history_window;
 pub(crate) mod kind;
 /// Order entry and management
 pub mod order_plant;
+/// Order state tracking and fill confirmation helpers
+pub mod order_state;
 /// Position and P&L tracking
 pub mod pnl_plant;
+/// Typed rows and options for PnL snapshot helpers
+pub mod pnl_snapshot;
 /// Optional agreement review, acceptance and market data self-certification
 pub mod repository_plant;
 pub(crate) mod session;
@@ -33,6 +39,9 @@ pub mod subscription;
 pub(crate) mod tag;
 #[cfg(test)]
 pub(crate) mod test_support;
+
+#[cfg(test)]
+mod supervisor_tests;
 /// Real-time market data subscription
 pub mod ticker_plant;
 pub(crate) mod trade_routes;
