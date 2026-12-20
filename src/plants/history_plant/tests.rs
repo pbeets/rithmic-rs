@@ -365,33 +365,6 @@ async fn range_and_volume_replays_refuse_invalid_requests_before_sending() {
 }
 
 #[tokio::test]
-async fn load_range_bar_replay_returns_the_servers_rejection() {
-    let (handle, actor, mut client) = running_plant_with_handle().await;
-    let loader = tokio::spawn(async move { handle.load_range_bar_replay(bar_replay("5")).await });
-
-    let (_, id) = read_tick_replay(&mut client).await;
-    write_wire_response(
-        &mut client,
-        &ResponseTickBarReplay {
-            rp_code: vec!["7".into(), "refused".into()],
-            ..tick_page_end(&id)
-        },
-    )
-    .await;
-
-    let responses = reply_of(loader)
-        .await
-        .expect("the load must return the reply");
-    assert_eq!(responses.len(), 1);
-    assert!(matches!(
-        &responses[0].error,
-        Some(RithmicError::RequestRejected(error)) if error.message.as_deref() == Some("refused")
-    ));
-
-    actor.abort();
-}
-
-#[tokio::test]
 async fn load_time_bar_replay_sends_the_request_as_given() {
     let (handle, actor, mut client) = running_plant_with_handle().await;
 

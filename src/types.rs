@@ -1177,23 +1177,23 @@ impl TickBarReplayRequest {
     }
 }
 
-/// The window and bar size for [`load_range_bar_replay`] or [`load_volume_bar_replay`].
-///
-/// The loader selects the bar type. Rithmic receives the size string as given.
+/// A range or volume bar replay request, passed to [`load_range_bar_replay`] or
+/// [`load_volume_bar_replay`]. The method you call picks the bar type.
 ///
 /// # Example
 ///
-/// ```no_run
-/// # use rithmic_rs::{BarReplayRequest, RithmicHistoryPlantHandle};
-/// # async fn example(handle: RithmicHistoryPlantHandle, size: &str) -> Result<(), rithmic_rs::RithmicError> {
+/// ```
+/// use rithmic_rs::BarReplayRequest;
+///
+/// # fn main() -> Result<(), rithmic_rs::RithmicError> {
 /// let request = BarReplayRequest::new()
 ///     .symbol("ESZ6")
 ///     .exchange("CME")
-///     .bar_type_specifier(size)
+///     .bar_type_specifier("500")
 ///     .start_time_sec(1_750_000_000)
-///     .end_time_sec(1_750_003_600);
-///
-/// let bars = handle.load_range_bar_replay(request).await?;
+///     .end_time_sec(1_750_003_600)
+///     .resume_bars(true)
+///     .build()?;
 /// # Ok(())
 /// # }
 /// ```
@@ -1209,15 +1209,17 @@ pub struct BarReplayRequest {
     pub symbol: String,
     /// The exchange code, e.g. `"CME"`.
     pub exchange: String,
-    /// Rithmic's raw bar size.
+    /// The bar size, as the string Rithmic expects. Sent as given.
     pub bar_type_specifier: String,
     /// Start of the window as a Unix timestamp in seconds.
     pub start_time_sec: i32,
     /// End of the window as a Unix timestamp in seconds.
     pub end_time_sec: i32,
-    /// Maximum number of bars to return.
+    /// Cap on records returned. Leaving this unset lets the server apply its
+    /// own cap of 10,000, silently.
     pub user_max_count: Option<i32>,
-    /// Rithmic's resume flag, left off when unset.
+    /// `Some(true)` lifts the server's 10,000 record cap, so the whole window
+    /// replays on this one request.
     pub resume_bars: Option<bool>,
 }
 
@@ -1239,7 +1241,7 @@ impl BarReplayRequest {
         self
     }
 
-    /// The raw bar size Rithmic expects for the selected loader.
+    /// The bar size, as the string Rithmic expects.
     pub fn bar_type_specifier(mut self, bar_type_specifier: impl Into<String>) -> Self {
         self.bar_type_specifier = bar_type_specifier.into();
         self
@@ -1257,19 +1259,20 @@ impl BarReplayRequest {
         self
     }
 
-    /// Maximum number of bars to return.
+    /// Cap the records returned.
     pub fn user_max_count(mut self, user_max_count: i32) -> Self {
         self.user_max_count = Some(user_max_count);
         self
     }
 
-    /// Set Rithmic's `resume_bars` flag.
+    /// Lift the server's 10,000 record cap so the whole window replays at once.
     pub fn resume_bars(mut self, resume_bars: bool) -> Self {
         self.resume_bars = Some(resume_bars);
         self
     }
 
-    /// Require an instrument, an ordered window and a nonblank bar size.
+    /// Requires a symbol, an exchange, a bar size that is not blank, and an
+    /// ordered time window.
     pub fn validate(&self) -> Result<(), RithmicError> {
         validate_replay_window(
             "bar replay",
@@ -1288,7 +1291,8 @@ impl BarReplayRequest {
         Ok(())
     }
 
-    /// Validate the request and return it on success.
+    /// Requires a symbol, an exchange, a bar size that is not blank, and an
+    /// ordered time window.
     pub fn build(self) -> Result<Self, RithmicError> {
         self.validate()?;
         Ok(self)
